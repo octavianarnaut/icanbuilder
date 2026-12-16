@@ -1,8 +1,17 @@
-//! Built-in primitives, grouped by category. Geometry is in 24-unit icon space,
-//! drawn with a 2-unit stroke and kept inside the 2-unit padding (2..22).
+//! Built-in primitives. Each is parametric: a direction and a size step.
+//! Templates are drawn in 24-unit icon space around the center (12, 12),
+//! pointing up; other directions are exact quarter turns.
 
-use crate::Element;
+use crate::geom::{pt, Path, Pt};
+use crate::Outline;
 use serde::Serialize;
+
+pub const CENTER: Pt = pt(12.0, 12.0);
+/// Size steps go down by at most this much from the default span.
+pub const MIN_SIZE: i32 = -4;
+/// Largest span any primitive can reach, in icon units.
+pub const MAX_SPAN: f64 = 22.0;
+pub const SIZE_STEP: i32 = 2;
 
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct Category {
@@ -12,70 +21,143 @@ pub struct Category {
 
 pub const CATEGORIES: &[Category] = &[
     Category { id: "base", name: "Base" },
-    Category { id: "arrows", name: "Symbols · Arrows" },
+    Category { id: "symbols", name: "Symbols" },
 ];
 
-#[derive(Debug, Clone, Copy, Serialize)]
-pub struct Primitive {
-    pub id: &'static str,
-    pub name: &'static str,
-    pub category: &'static str,
-    #[serde(skip)]
-    geometry: Geometry,
+/// Which directions a primitive supports. Directions are octants:
+/// 0 up, 1 up-right, 2 right, 3 down-right, 4 down, 5 down-left, 6 left, 7 up-left.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Directions {
+    None,
+    /// Vertical (0) or horizontal (2).
+    Two,
+    Four,
+    Eight,
 }
 
-#[derive(Debug, Clone, Copy)]
-enum Geometry {
-    Rect { x: f64, y: f64, w: f64, h: f64, rx: f64 },
-    Circle { cx: f64, cy: f64, r: f64 },
-    Paths(&'static [&'static str]),
-}
-
-impl Primitive {
-    pub fn elements(&self) -> Vec<Element> {
-        match self.geometry {
-            Geometry::Rect { x, y, w, h, rx } => vec![Element::Rect { x, y, w, h, rx }],
-            Geometry::Circle { cx, cy, r } => vec![Element::Circle { cx, cy, r }],
-            Geometry::Paths(ds) => ds.iter().map(|d| Element::Path { d: (*d).into() }).collect(),
+impl Directions {
+    pub fn allowed(self) -> Vec<u8> {
+        match self {
+            Directions::None => vec![0],
+            Directions::Two => vec![0, 2],
+            Directions::Four => vec![0, 2, 4, 6],
+            Directions::Eight => (0..8).collect(),
         }
     }
 }
 
-const fn arrow(id: &'static str, name: &'static str, paths: &'static [&'static str]) -> Primitive {
-    Primitive { id, name, category: "arrows", geometry: Geometry::Paths(paths) }
+type Lines = &'static [&'static [(f64, f64)]];
+
+#[derive(Debug, Clone, Copy)]
+enum Kind {
+    Square { rx: f64 },
+    Circle,
+    /// Polylines pointing up, and optionally a diagonal variant pointing up-right.
+    Lines { up: Lines, diag: Option<Lines> },
 }
 
-/// Optical sizing: the circle (d=20) is larger than the square (18)
-/// so both read as the same size.
+#[derive(Debug, Clone, Copy)]
+pub struct Primitive {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub category: &'static str,
+    pub directions: Directions,
+    pub default_direction: u8,
+    /// Default extent in icon units; size steps add to this.
+    pub span: f64,
+    kind: Kind,
+}
+
+impl Primitive {
+    pub fn max_size(&self) -> i32 {
+        (((MAX_SPAN - self.span) as i32) / SIZE_STEP) * SIZE_STEP
+    }
+
+    pub fn clamp_size(&self, size: i32) -> i32 {
+        let s = (size as f64 / SIZE_STEP as f64).round() as i32 * SIZE_STEP;
+        s.clamp(MIN_SIZE, self.max_size())
+    }
+
+    pub fn clamp_direction(&self, d: u8) -> u8 {
+        let allowed = self.directions.allowed();
+        if allowed.contains(&(d % 8)) { d % 8 } else { self.default_direction }
+    }
+
+    /// Geometry centered on the icon, before the shape's offset.
+    pub fn outline(&self, direction: u8, size: i32) -> Outline {
+        let span = self.span + self.clamp_size(size) as f64;
+        let k = span / self.span;
+        let d = self.clamp_direction(direction);
+        match self.kind {
+            Kind::Square { rx } => {
+                let x = CENTER.x - span / 2.0;
+                Outline::Rect { x, y: CENTER.y - span / 2.0, w: span, h: span, rx }
+            }
+            Kind::Circle => Outline::Circle { c: CENTER, r: span / 2.0 },
+            Kind::Lines { up, diag } => {
+                let (tpl, quarters) = match diag {
+                    Some(dg) if d % 2 == 1 => (dg, (d - 1) / 2),
+                    _ => (up, d / 2),
+                };
+                Outline::Lines(
+                    tpl.iter()
+                        .map(|line| {
+                            let pts: Vec<Pt> = line
+                                .iter()
+                                .map(|&(x, y)| pt(x, y).rotate(CENTER, quarters).scale(CENTER, k))
+                                .collect();
+                            Path::polyline(&pts)
+                        })
+                        .collect(),
+                )
+            }
+        }
+    }
+}
+
 pub const PRIMITIVES: &[Primitive] = &[
-    Primitive { id: "square", name: "Square", category: "base", geometry: Geometry::Rect { x: 3.0, y: 3.0, w: 18.0, h: 18.0, rx: 2.0 } },
-    Primitive { id: "circle", name: "Circle", category: "base", geometry: Geometry::Circle { cx: 12.0, cy: 12.0, r: 10.0 } },
-    arrow("arrow-up", "Arrow up", &["M12 19V5", "M5 12l7-7 7 7"]),
-    arrow("arrow-right", "Arrow right", &["M5 12h14", "M12 5l7 7-7 7"]),
-    arrow("arrow-down", "Arrow down", &["M12 5v14", "M19 12l-7 7-7-7"]),
-    arrow("arrow-left", "Arrow left", &["M19 12H5", "M12 19l-7-7 7-7"]),
-    arrow("arrow-up-right", "Arrow up right", &["M7 17L17 7", "M7 7h10v10"]),
-    arrow("arrow-down-right", "Arrow down right", &["M7 7l10 10", "M17 7v10H7"]),
-    arrow("arrow-down-left", "Arrow down left", &["M17 7L7 17", "M17 17H7V7"]),
-    arrow("arrow-up-left", "Arrow up left", &["M17 17L7 7", "M7 17V7h10"]),
-    arrow("chevron-up", "Chevron up", &["M18 15l-6-6-6 6"]),
-    arrow("chevron-right", "Chevron right", &["M9 18l6-6-6-6"]),
-    arrow("chevron-down", "Chevron down", &["M6 9l6 6 6-6"]),
-    arrow("chevron-left", "Chevron left", &["M15 18l-6-6 6-6"]),
-    arrow("chevrons-right", "Double chevron right", &["M6 17l5-5-5-5", "M13 17l5-5-5-5"]),
-    arrow("chevrons-left", "Double chevron left", &["M18 17l-5-5 5-5", "M11 17l-5-5 5-5"]),
-    arrow("arrow-left-right", "Arrow left right", &["M8 3L4 7l4 4", "M4 7h16", "M16 21l4-4-4-4", "M20 17H4"]),
-    arrow("arrow-up-down", "Arrow up down", &["M3 8l4-4 4 4", "M7 4v16", "M21 16l-4 4-4-4", "M17 20V4"]),
-    arrow("move", "Move", &["M12 2v20", "M2 12h20", "M9 5l3-3 3 3", "M9 19l3 3 3-3", "M5 9l-3 3 3 3", "M19 9l3 3-3 3"]),
-    arrow("corner-down-right", "Corner down right", &["M15 10l5 5-5 5", "M4 4v7a4 4 0 0 0 4 4h12"]),
-    arrow("corner-up-left", "Corner up left", &["M9 14L4 9l5-5", "M20 20v-7a4 4 0 0 0-4-4H4"]),
+    // Optical sizing: the circle (d=20) is larger than the square (18).
+    Primitive { id: "square", name: "Square", category: "base", directions: Directions::None, default_direction: 0, span: 18.0, kind: Kind::Square { rx: 2.0 } },
+    Primitive { id: "circle", name: "Circle", category: "base", directions: Directions::None, default_direction: 0, span: 20.0, kind: Kind::Circle },
+    Primitive {
+        id: "arrow", name: "Arrow", category: "symbols", directions: Directions::Eight, default_direction: 2, span: 14.0,
+        kind: Kind::Lines {
+            up: &[&[(12.0, 19.0), (12.0, 5.0)], &[(5.0, 12.0), (12.0, 5.0), (19.0, 12.0)]],
+            diag: Some(&[&[(7.0, 17.0), (17.0, 7.0)], &[(7.0, 7.0), (17.0, 7.0), (17.0, 17.0)]]),
+        },
+    },
+    Primitive {
+        id: "chevron", name: "Chevron", category: "symbols", directions: Directions::Four, default_direction: 2, span: 12.0,
+        kind: Kind::Lines { up: &[&[(6.0, 15.0), (12.0, 9.0), (18.0, 15.0)]], diag: None },
+    },
+    Primitive {
+        id: "chevrons", name: "Double chevron", category: "symbols", directions: Directions::Four, default_direction: 2, span: 12.0,
+        kind: Kind::Lines { up: &[&[(7.0, 11.0), (12.0, 6.0), (17.0, 11.0)], &[(7.0, 18.0), (12.0, 13.0), (17.0, 18.0)]], diag: None },
+    },
+    Primitive {
+        id: "two-way", name: "Two-way arrow", category: "symbols", directions: Directions::Two, default_direction: 2, span: 18.0,
+        kind: Kind::Lines {
+            up: &[
+                &[(3.0, 8.0), (7.0, 4.0), (11.0, 8.0)], &[(7.0, 4.0), (7.0, 20.0)],
+                &[(13.0, 16.0), (17.0, 20.0), (21.0, 16.0)], &[(17.0, 20.0), (17.0, 4.0)],
+            ],
+            diag: None,
+        },
+    },
+    Primitive {
+        id: "move", name: "Move", category: "symbols", directions: Directions::None, default_direction: 0, span: 20.0,
+        kind: Kind::Lines {
+            up: &[
+                &[(12.0, 2.0), (12.0, 22.0)], &[(2.0, 12.0), (22.0, 12.0)],
+                &[(9.0, 5.0), (12.0, 2.0), (15.0, 5.0)], &[(9.0, 19.0), (12.0, 22.0), (15.0, 19.0)],
+                &[(5.0, 9.0), (2.0, 12.0), (5.0, 15.0)], &[(19.0, 9.0), (22.0, 12.0), (19.0, 15.0)],
+            ],
+            diag: None,
+        },
+    },
 ];
 
 pub fn get(id: &str) -> Option<&'static Primitive> {
     PRIMITIVES.iter().find(|p| p.id == id)
-}
-
-/// A primitive as a standalone 24x24 SVG body, for sidebar thumbnails.
-pub fn preview_svg(p: &Primitive) -> String {
-    p.elements().iter().map(Element::to_svg).collect()
 }

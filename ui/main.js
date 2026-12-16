@@ -97,7 +97,7 @@ function render() {
     world.appendChild(wrap); // must be in the DOM for getBBox
     const pad = ws.style.stroke_width / 2;
     for (const s of a.shapes) {
-      const g = el("g", { transform: `translate(${s.x} ${s.y})` }, shapes);
+      const g = el("g", {}, shapes);
       g.dataset.id = s.id;
       drawElements(g, s.elements);
       const b = g.getBBox();
@@ -128,16 +128,45 @@ function render() {
   renderInspector();
 }
 
+const ARROWS = ["↑", "↗", "→", "↘", "↓", "↙", "←", "↖"];
+
 function renderInspector() {
   const box = document.getElementById("inspector");
   const a = ws.artboards.find((x) => x.id === active);
   const s = selectedShape();
+  const gap = `<div class="row"><span>Gap</span><span class="stepper"><button data-gap="-0.5">−</button><b>${ws.style.gap}</b><button data-gap="0.5">+</button></span></div>`;
   if (!s) {
-    box.innerHTML = a ? `<b>${a.name}</b><br>${a.shapes.length} shape${a.shapes.length === 1 ? "" : "s"} · click a primitive to add it here` : "";
-    return;
+    box.innerHTML = (a ? `<b>${a.name}</b><div class="note">${a.shapes.length} shape${a.shapes.length === 1 ? "" : "s"} · click a primitive to add it here</div>` : "") + gap;
+  } else {
+    const p = library.primitives.find((x) => x.id === s.primitive);
+    const dirs = p.directions.length > 1
+      ? `<div class="row"><span>Direction</span><span class="dirs">${p.directions.map((d) =>
+          `<button data-dir="${d}" class="${d === s.direction ? "on" : ""}" title="R to rotate">${p.directions.length === 2 ? (d === 0 ? "↕" : "↔") : ARROWS[d]}</button>`).join("")}</span></div>`
+      : "";
+    const size = `<div class="row"><span>Size</span><span class="stepper"><button data-size="-1" ${s.size <= p.min_size ? "disabled" : ""}>−</button><b>${p.span + s.size}</b><button data-size="1" ${s.size >= p.max_size ? "disabled" : ""}>+</button></span></div>`;
+    box.innerHTML = `<b>${p.name}</b><div class="note">x ${s.x}, y ${s.y} · drag or arrow keys · ⌫ delete</div>${dirs}${size}${gap}`;
   }
+  box.querySelectorAll("[data-dir]").forEach((b) => b.onclick = () => setDirection(+b.dataset.dir));
+  box.querySelectorAll("[data-size]").forEach((b) => b.onclick = () => stepSize(+b.dataset.size));
+  box.querySelectorAll("[data-gap]").forEach((b) => b.onclick = async () => { ws = await invoke("set_gap", { gap: ws.style.gap + +b.dataset.gap }); render(); });
+}
+
+async function setDirection(d) {
+  ws = await invoke("set_direction", { artboard: selected.artboard, shape: selected.shape, direction: d });
+  render();
+}
+
+async function stepSize(dir) {
+  const s = selectedShape();
   const p = library.primitives.find((x) => x.id === s.primitive);
-  box.innerHTML = `<b>${p ? p.name : s.primitive}</b><br>offset x ${s.x}, y ${s.y} (icon units)<br>drag or arrow keys to move · ⌫ delete`;
+  ws = await invoke("set_size", { artboard: selected.artboard, shape: selected.shape, size: s.size + dir * p.size_step });
+  render();
+}
+
+function rotateSelected() {
+  const s = selectedShape();
+  const dirs = library.primitives.find((x) => x.id === s.primitive).directions;
+  if (dirs.length > 1) setDirection(dirs[(dirs.indexOf(s.direction) + 1) % dirs.length]);
 }
 
 function renderLibrary() {
@@ -198,8 +227,7 @@ board.addEventListener("pointerdown", (e) => {
   render();
   const s = selectedShape();
   if (!s) return;
-  const node = world.querySelector(`.artboard[data-id="${active}"] .shapes > g[data-id="${s.id}"]`);
-  drag = { kind: "shape", sx: e.clientX, sy: e.clientY, ox: s.x, oy: s.y, x: s.x, y: s.y, node };
+  drag = { kind: "shape", sx: e.clientX, sy: e.clientY, ox: s.x, oy: s.y, x: s.x, y: s.y, busy: false };
   board.setPointerCapture(e.pointerId);
 });
 
@@ -213,16 +241,27 @@ board.addEventListener("pointermove", (e) => {
     const k = PX * view.z;
     drag.x = snap(drag.ox + (e.clientX - drag.sx) / k);
     drag.y = snap(drag.oy + (e.clientY - drag.sy) / k);
-    drag.node.setAttribute("transform", `translate(${drag.x} ${drag.y})`);
+    liveMove();
   }
 });
+
+// Each snapped step goes through the core, so gaps update live while dragging.
+async function liveMove() {
+  const d = drag;
+  const s = selectedShape();
+  if (!d || d.busy || !s || (s.x === d.x && s.y === d.y)) return;
+  d.busy = true;
+  await moveSelected(d.x, d.y);
+  d.busy = false;
+  if (drag === d) liveMove(); // catch up if the pointer moved meanwhile
+}
 
 const endDrag = async () => {
   if (!drag) return;
   const d = drag;
-  drag = null;
   board.classList.remove("panning");
-  if (d.kind === "shape" && (d.x !== d.ox || d.y !== d.oy)) await moveSelected(d.x, d.y);
+  if (d.kind === "shape") { d.busy = false; await liveMove(); }
+  drag = null;
 };
 board.addEventListener("pointerup", endDrag);
 board.addEventListener("pointercancel", endDrag);
@@ -269,6 +308,9 @@ window.addEventListener("keydown", async (e) => {
   const step = e.shiftKey ? 2 : 1;
   const nudge = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] }[e.key];
   if (nudge) { e.preventDefault(); await moveSelected(s.x + nudge[0], s.y + nudge[1]); return; }
+  if (e.key === "r" || e.key === "R") { rotateSelected(); return; }
+  if (e.key === "[") { stepSize(-1); return; }
+  if (e.key === "]") { stepSize(1); return; }
   if (e.key === "Backspace" || e.key === "Delete") {
     e.preventDefault();
     ws = await invoke("delete_shape", { artboard: selected.artboard, shape: selected.shape });

@@ -60,3 +60,15 @@ body { display: flex; background: var(--bg); color: var(--fg); font: 12px system
 .prims svg { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 .inspector { margin-top: auto; padding: 12px 14px; border-top: 1px solid var(--line); color: var(--muted); min-height: 64px; line-height: 1.6; }
 .inspector b { color: var(--fg); font-weight: 600; }
+.inspector .note { margin: 2px 0 10px; }
+.inspector .row { display: flex; align-items: center; justify-content: space-between; margin-top: 8px; }
+.inspector .stepper, .inspector .dirs { display: flex; align-items: center; gap: 4px; }
+.inspector .dirs { flex-wrap: wrap; justify-content: flex-end; max-width: 150px; }
+.inspector .stepper b { min-width: 28px; text-align: center; font-variant-numeric: tabular-nums; }
+.inspector button {
+  min-width: 26px; height: 26px; border: 1px solid var(--line); border-radius: 6px; background: transparent;
+  color: var(--fg); font: inherit; cursor: pointer; padding: 0 4px;
+}
+.inspector button:hover:not(:disabled) { border-color: var(--accent); }
+.inspector button.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+.inspector button:disabled { opacity: .35; cursor: default; }
