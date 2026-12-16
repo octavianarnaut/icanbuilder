@@ -9,7 +9,7 @@
   "app": {
     "withGlobalTauri": true,
     "windows": [
-      { "title": "Icon Builder", "width": 760, "height": 640, "resizable": true }
+      { "title": "Icon Builder", "width": 1280, "height": 820, "resizable": true }
     ],
     "security": { "csp": null }
   },
