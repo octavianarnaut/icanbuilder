@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use icon_core::{library, Element, Workspace, WorkspaceView};
+use icon_core::{library, BoolOp, Element, Workspace, WorkspaceView};
 use serde::Serialize;
 use std::sync::Mutex;
 use tauri::State;
@@ -38,7 +38,7 @@ fn get_library() -> Library {
                 let mut w = Workspace::new();
                 let a = w.artboards[0].id;
                 w.add_shape(a, p.id).unwrap();
-                let svg: String = w.view().artboards[0].shapes[0].elements.iter().map(Element::to_svg).collect();
+                let svg: String = w.view().artboards[0].render[0].elements.iter().map(Element::to_svg).collect();
                 LibraryItem {
                     id: p.id,
                     name: p.name,
@@ -78,28 +78,65 @@ fn add_shape(artboard: u32, primitive: String, state: State<AppState>) -> Res<(u
 }
 
 #[tauri::command]
-fn move_shape(artboard: u32, shape: u32, x: f64, y: f64, state: State<AppState>) -> Res<WorkspaceView> {
-    Ok(with(&state, |w| w.move_shape(artboard, shape, x, y))?.1)
+fn move_layers(artboard: u32, ids: Vec<u32>, dx: f64, dy: f64, state: State<AppState>) -> Res<WorkspaceView> {
+    Ok(with(&state, |w| w.move_layers(artboard, &ids, dx, dy))?.1)
 }
 
 #[tauri::command]
-fn set_direction(artboard: u32, shape: u32, direction: u8, state: State<AppState>) -> Res<WorkspaceView> {
-    Ok(with(&state, |w| w.set_direction(artboard, shape, direction))?.1)
+fn set_direction(artboard: u32, id: u32, direction: u8, state: State<AppState>) -> Res<WorkspaceView> {
+    Ok(with(&state, |w| w.set_direction(artboard, id, direction))?.1)
 }
 
 #[tauri::command]
-fn set_size(artboard: u32, shape: u32, size: i32, state: State<AppState>) -> Res<WorkspaceView> {
-    Ok(with(&state, |w| w.set_size(artboard, shape, size))?.1)
+fn set_size(artboard: u32, id: u32, size: i32, state: State<AppState>) -> Res<WorkspaceView> {
+    Ok(with(&state, |w| w.set_size(artboard, id, size))?.1)
 }
 
 #[tauri::command]
-fn set_gap(gap: f64, state: State<AppState>) -> Res<WorkspaceView> {
-    Ok(with(&state, |w| Ok(w.set_gap(gap)))?.1)
+fn set_visible(artboard: u32, id: u32, visible: bool, state: State<AppState>) -> Res<WorkspaceView> {
+    Ok(with(&state, |w| w.set_visible(artboard, id, visible))?.1)
 }
 
 #[tauri::command]
-fn delete_shape(artboard: u32, shape: u32, state: State<AppState>) -> Res<WorkspaceView> {
-    Ok(with(&state, |w| w.delete_shape(artboard, shape))?.1)
+fn rename(artboard: u32, id: u32, name: String, state: State<AppState>) -> Res<WorkspaceView> {
+    Ok(with(&state, |w| w.rename(artboard, id, &name))?.1)
+}
+
+#[tauri::command]
+fn rename_artboard(artboard: u32, name: String, state: State<AppState>) -> Res<WorkspaceView> {
+    Ok(with(&state, |w| w.rename_artboard(artboard, &name))?.1)
+}
+
+#[tauri::command]
+fn make_boolean(artboard: u32, a: u32, b: u32, state: State<AppState>) -> Res<(u32, WorkspaceView)> {
+    with(&state, |w| w.make_boolean(artboard, a, b))
+}
+
+#[tauri::command]
+fn release_boolean(artboard: u32, id: u32, state: State<AppState>) -> Res<WorkspaceView> {
+    Ok(with(&state, |w| w.release_boolean(artboard, id))?.1)
+}
+
+#[tauri::command]
+fn swap_boolean(artboard: u32, id: u32, state: State<AppState>) -> Res<WorkspaceView> {
+    Ok(with(&state, |w| w.swap_boolean(artboard, id))?.1)
+}
+
+#[tauri::command]
+fn set_boolean(artboard: u32, id: u32, op: BoolOp, gap: f64, state: State<AppState>) -> Res<WorkspaceView> {
+    Ok(with(&state, |w| w.set_boolean(artboard, id, op, gap))?.1)
+}
+
+#[tauri::command]
+fn delete_layers(artboard: u32, ids: Vec<u32>, state: State<AppState>) -> Res<WorkspaceView> {
+    Ok(with(&state, |w| {
+        for id in ids {
+            // A layer may already be gone with its parent; that's fine.
+            let _ = w.delete_layer(artboard, id);
+        }
+        Ok(())
+    })?
+    .1)
 }
 
 #[tauri::command]
@@ -111,8 +148,9 @@ fn main() {
     tauri::Builder::default()
         .manage(AppState(Mutex::new(Workspace::new())))
         .invoke_handler(tauri::generate_handler![
-            get_library, get_workspace, add_artboard, add_shape, move_shape,
-            set_direction, set_size, set_gap, delete_shape, export_svg
+            get_library, get_workspace, add_artboard, add_shape, move_layers, set_direction, set_size,
+            set_visible, rename, rename_artboard, make_boolean, release_boolean, swap_boolean, set_boolean, delete_layers,
+            export_svg
         ])
         .run(tauri::generate_context!())
         .expect("error while running Icon Builder");
