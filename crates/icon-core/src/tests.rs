@@ -20,6 +20,10 @@ fn artboards() {
     assert_eq!(w.artboards.len(), 1);
     w.add_artboard();
     assert_eq!(w.artboards[1].name, "Icon 2");
+    let id = w.artboards[1].id;
+    w.rename_artboard(id, "  Weather ").unwrap();
+    w.rename_artboard(id, "   ").unwrap(); // blank names are ignored
+    assert_eq!(w.artboards[1].name, "Weather");
 }
 
 #[test]

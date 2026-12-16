@@ -41,6 +41,7 @@ fn call(w: &mut Workspace, cmd: &str, a: &Value) -> Result<Value, String> {
         "set_size" => { e(w.set_size(ab, u("id"), a["size"].as_i64().unwrap() as i32))?; Ok(view(w)) }
         "set_visible" => { e(w.set_visible(ab, u("id"), a["visible"].as_bool().unwrap()))?; Ok(view(w)) }
         "rename" => { e(w.rename(ab, u("id"), a["name"].as_str().unwrap()))?; Ok(view(w)) }
+        "rename_artboard" => { e(w.rename_artboard(ab, a["name"].as_str().unwrap()))?; Ok(view(w)) }
         "make_boolean" => { let id = w.make_boolean(ab, u("a"), u("b")).map_err(|e| e.to_string())?; Ok(json!([id, view(w)])) }
         "release_boolean" => { e(w.release_boolean(ab, u("id")))?; Ok(view(w)) }
         "swap_boolean" => { e(w.swap_boolean(ab, u("id")))?; Ok(view(w)) }

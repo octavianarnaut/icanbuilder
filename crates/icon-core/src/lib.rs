@@ -397,6 +397,15 @@ impl Workspace {
         id
     }
 
+    pub fn rename_artboard(&mut self, id: u32, name: &str) -> Result<(), Error> {
+        let name = name.trim();
+        let a = self.artboard_mut(id)?;
+        if !name.is_empty() {
+            a.name = name.to_string();
+        }
+        Ok(())
+    }
+
     pub fn artboard(&self, id: u32) -> Result<&Artboard, Error> {
         self.artboards.iter().find(|a| a.id == id).ok_or(Error::NoArtboard(id))
     }

@@ -113,8 +113,11 @@ function render() {
 
     const label = document.createElement("div");
     label.className = "label";
-    label.innerHTML = `<span class="mini"></span><span>${esc(a.name)}</span>`;
+    label.innerHTML = `<span class="mini"></span><span class="title" title="Double-click to rename">${esc(a.name)}</span>`;
     invoke("export_svg", { artboard: a.id }).then((s) => (label.firstChild.innerHTML = s));
+    label.addEventListener("pointerdown", (e) => e.stopPropagation());
+    label.addEventListener("click", () => { if (active !== a.id) { active = a.id; selection = []; render(); } });
+    label.addEventListener("dblclick", () => renameArtboard(a.id, label.querySelector(".title")));
     wrap.appendChild(label);
 
     const svg = el("svg", { class: "canvas", viewBox: `0 0 ${UNITS} ${UNITS}` }, wrap);
@@ -179,7 +182,9 @@ function layerIcon(l) {
 
 function renderLayers() {
   const a = art();
-  document.getElementById("layers-title").textContent = `${a.name} · Layers`;
+  const title = document.getElementById("layers-title");
+  title.innerHTML = `<span class="title" title="Double-click to rename">${esc(a.name)}</span>`;
+  title.ondblclick = () => renameArtboard(a.id, title.querySelector(".title"));
   document.getElementById("bool-btn").disabled = !canBoolean();
   const root = document.getElementById("layers");
   root.replaceChildren();
@@ -233,6 +238,34 @@ function renderLayers() {
     });
   };
   walk(a.layers, 0, null);
+}
+
+// Inline rename for an artboard: swaps the given name element for an input.
+function renameArtboard(id, nameEl) {
+  if (!nameEl) return;
+  const a = ws.artboards.find((x) => x.id === id);
+  const input = document.createElement("input");
+  input.className = "rename";
+  input.value = a.name;
+  nameEl.replaceWith(input);
+  renaming = `artboard-${id}`;
+  let finished = false;
+  const done = async (save) => {
+    if (finished) return;
+    finished = true;
+    renaming = null;
+    if (save) ws = await invoke("rename_artboard", { artboard: id, name: input.value });
+    render();
+  };
+  input.onkeydown = (e) => {
+    e.stopPropagation();
+    if (e.key === "Enter") done(true);
+    if (e.key === "Escape") done(false);
+  };
+  input.onblur = () => done(true);
+  input.onpointerdown = (e) => e.stopPropagation();
+  input.focus();
+  input.select();
 }
 
 document.getElementById("bool-btn").onclick = () => makeBoolean();

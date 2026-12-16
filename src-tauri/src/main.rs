@@ -103,6 +103,11 @@ fn rename(artboard: u32, id: u32, name: String, state: State<AppState>) -> Res<W
 }
 
 #[tauri::command]
+fn rename_artboard(artboard: u32, name: String, state: State<AppState>) -> Res<WorkspaceView> {
+    Ok(with(&state, |w| w.rename_artboard(artboard, &name))?.1)
+}
+
+#[tauri::command]
 fn make_boolean(artboard: u32, a: u32, b: u32, state: State<AppState>) -> Res<(u32, WorkspaceView)> {
     with(&state, |w| w.make_boolean(artboard, a, b))
 }
@@ -144,7 +149,7 @@ fn main() {
         .manage(AppState(Mutex::new(Workspace::new())))
         .invoke_handler(tauri::generate_handler![
             get_library, get_workspace, add_artboard, add_shape, move_layers, set_direction, set_size,
-            set_visible, rename, make_boolean, release_boolean, swap_boolean, set_boolean, delete_layers,
+            set_visible, rename, rename_artboard, make_boolean, release_boolean, swap_boolean, set_boolean, delete_layers,
             export_svg
         ])
         .run(tauri::generate_context!())

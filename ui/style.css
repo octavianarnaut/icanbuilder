@@ -94,3 +94,6 @@ body { display: flex; background: var(--bg); color: var(--fg); font: 12px system
 .inspector button:hover:not(:disabled) { border-color: var(--accent); }
 .inspector button.on { background: var(--accent); border-color: var(--accent); color: #fff; }
 .inspector button:disabled { opacity: .35; cursor: default; }
+.artboard .label { pointer-events: auto; cursor: default; }
+input.rename { font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--accent); border-radius: 4px; padding: 1px 4px; width: 140px; }
+#layers-title .title { cursor: default; }
