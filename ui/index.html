@@ -6,14 +6,20 @@
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
+  <aside id="layers-panel" class="panel left">
+    <header><span id="layers-title">Layers</span>
+      <button id="bool-btn" title="Wrap 2 selected layers in a Boolean (⌘B)" disabled>Boolean</button>
+    </header>
+    <div id="layers"></div>
+  </aside>
   <main id="board">
     <div id="world"></div>
     <div class="hud">
       <span id="zoom">100%</span>
-      <span class="hint">Space + drag or scroll to pan · ⌘ + scroll or pinch to zoom · ⇧1 fit · R rotate · [ ] size · ⌫ delete</span>
+      <span class="hint">Space + drag or scroll to pan · ⌘ + scroll or pinch to zoom · ⇧1 fit · R rotate · [ ] size · ⌘B Boolean · ⌫ delete</span>
     </div>
   </main>
-  <aside id="sidebar">
+  <aside id="sidebar" class="panel">
     <div id="library"></div>
     <div id="inspector" class="inspector"></div>
   </aside>

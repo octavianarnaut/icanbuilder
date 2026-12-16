@@ -15,12 +15,16 @@ fn main() {
     for (shapes, caption) in cases {
         let mut w = Workspace::new();
         let a = w.artboards[0].id;
+        let mut ids = vec![];
         for &(p, x, y, d, s) in shapes.iter() {
             let id = w.add_shape(a, p).unwrap();
-            w.move_shape(a, id, x, y).unwrap();
+            w.move_layers(a, &[id], x, y).unwrap();
             w.set_direction(a, id, d).unwrap();
             w.set_size(a, id, s).unwrap();
+            ids.push(id);
         }
+        // Each case is a Subtract Boolean: the second shape cuts the first.
+        w.make_boolean(a, ids[0], ids[1]).unwrap();
         let svg = w.export_svg(a).unwrap();
         let big = svg.replacen(r#"width="24" height="24""#, r#"width="192" height="192" style="background:#f4f4f5""#, 1);
         html += &format!("<figure style='margin:0'>{big}<div style='display:flex;gap:8px;align-items:center;margin-top:6px'>{svg}<span>{caption}</span></div></figure>");
