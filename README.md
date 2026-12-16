@@ -3,6 +3,8 @@
 Rust core (`crates/icon-core`) + Tauri 2 shell (`src-tauri`), plain HTML UI (`ui`).
 
 Run: `npm install` once, then `npm run dev`.
+App: `npx tauri build --bundles app`, then copy `target/release/bundle/macos/Icon Builder.app` to ~/Applications.
+Families are `.iconfamily` files (JSON); every change is saved to disk. Before the first Save as, work goes to `autosave.iconfamily` in ~/Library/Application Support/com.octavian.iconbuilder.
 Test core: `cargo test -p icon-core`.
 
 Browser harness (real core, no Tauri): `cargo run -p icon-core --example dev_server`, then open http://localhost:8790.

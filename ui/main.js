@@ -36,6 +36,8 @@ let area = "board";         // where keyboard input goes: "board" | "nodes"
 let space = false;
 let wheelZoom = localStorage.getItem("icon-builder.wheelZoom") === "1";
 let layout = [];            // [{ id, x, y }] canvas positions in world px
+let native = false;         // running in the app (files on disk) vs the browser harness
+let doc = null;             // { name, path } of the open family file
 
 const S = () => P.settings.size;
 const canvas = (id = active) => P.canvases.find((c) => c.id === id);
@@ -69,6 +71,7 @@ async function run(cmd, args) {
 
 let saveTimer = null;
 function scheduleSave() {
+  if (native) return; // the app saves to disk itself after every change
   clearTimeout(saveTimer);
   saveTimer = setTimeout(async () => {
     const proj = await invoke("call", { cmd: "save", args: {} });
@@ -116,7 +119,7 @@ function renderAll() {
   if (selEdge && !P.edges.some((e) => e.id === selEdge)) selEdge = null;
   $("undo").disabled = !P.can_undo;
   $("redo").disabled = !P.can_redo;
-  $("doc-title").textContent = `${P.canvases.length} icon${P.canvases.length === 1 ? "" : "s"} · ${S()}px · stroke ${P.settings.stroke}`;
+  $("doc-title").textContent = `${doc ? doc.name + " · " : ""}${P.canvases.length} icon${P.canvases.length === 1 ? "" : "s"} · ${S()}px · stroke ${P.settings.stroke}`;
   renderBoard();
   renderLeft();
   renderGraph();
@@ -1042,7 +1045,7 @@ function canvasSection(c) {
   btns.querySelector('[data-a="copy"]').onclick = async () => {
     try { await navigator.clipboard.writeText(c.svg); toast("SVG copied"); } catch { toast("Couldn't reach the clipboard"); }
   };
-  btns.querySelector('[data-a="dl"]').onclick = () => download(`${c.name}.svg`, c.svg);
+  btns.querySelector('[data-a="dl"]').onclick = () => native ? nativeFile("export_one", { canvas: c.id }) : download(`${c.name}.svg`, c.svg);
   sec.appendChild(btns);
   return sec;
 }
@@ -1172,9 +1175,38 @@ $("zoom-btn").onclick = (e) => {
   setTimeout(() => { input.focus(); input.select(); });
 };
 
+// Native file commands: they return a new view, a status message, or null if cancelled.
+async function nativeFile(cmd, args = {}) {
+  try {
+    const r = await invoke(cmd, args);
+    if (r && typeof r === "object") {
+      if (r.doc) doc = r.doc;
+      P = r.view ?? P;
+      selLayers = []; selNodes = []; active = null;
+      renderAll(); zoomFit();
+    } else if (typeof r === "string") toast(r);
+    return r;
+  } catch (e) { toast(String(e)); }
+}
+const fileOpen = () => nativeFile("file_open");
+const fileSaveAs = () => nativeFile("file_save_as").then((r) => r && toast(`Saving to ${doc.name}. Every change is saved automatically.`));
+
 $("file-menu").onclick = (e) => {
   if (!menu.hidden) return closeMenu();
   const r = e.currentTarget.getBoundingClientRect();
+  if (native) {
+    return showMenu(r.left, r.bottom + 4, [
+      { label: "New family", action: () => nativeFile("file_new", { sample: false }) },
+      { label: "New from sample", action: () => nativeFile("file_new", { sample: true }) },
+      { label: "Open…", kb: "⌘O", action: fileOpen },
+      { label: doc?.path ? "Save as copy…" : "Save as…", kb: "⇧⌘S", action: fileSaveAs },
+      { sep: true },
+      { label: "Export all SVGs to folder…", action: () => nativeFile("export_all") },
+      { label: "Export this canvas as SVG…", disabled: !active, action: () => nativeFile("export_one", { canvas: active }) },
+      { sep: true },
+      { head: doc?.path ? "Autosaves to this file" : "Autosaved in the app until you save it" },
+    ]);
+  }
   showMenu(r.left, r.bottom + 4, [
     { label: "Download all SVGs", action: () => P.canvases.forEach((c, i) => setTimeout(() => download(`${c.name}.svg`, c.svg), i * 150)) },
     { label: "Save family as JSON", action: async () => download("family.json", JSON.stringify(await invoke("call", { cmd: "save", args: {} }), null, 2)) },
@@ -1204,6 +1236,8 @@ window.addEventListener("keydown", async (e) => {
   if (e.code === "Space") { e.preventDefault(); if (!space) { space = true; board.classList.add("space"); } return; }
   if (mod && e.key.toLowerCase() === "z") { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
   if (mod && e.key.toLowerCase() === "y") { e.preventDefault(); redo(); return; }
+  if (native && mod && e.key.toLowerCase() === "o") { e.preventDefault(); fileOpen(); return; }
+  if (native && mod && e.key.toLowerCase() === "s") { e.preventDefault(); if (e.shiftKey || !doc?.path) fileSaveAs(); else toast("Already saved: every change goes to disk"); return; }
   if ((mod && (e.key === "=" || e.key === "+")) || (!mod && (e.key === "=" || e.key === "+"))) { e.preventDefault(); zoomBy(2); return; }
   if ((mod && e.key === "-") || (!mod && (e.key === "-" || e.key === "_"))) { e.preventDefault(); zoomBy(0.5); return; }
   if (e.shiftKey && e.code === "Digit0") { e.preventDefault(); zoomAt(1, ...boardCenter()); return; }
@@ -1239,7 +1273,8 @@ window.addEventListener("blur", releaseSpace);
 
 (async () => {
   LIB = await invoke("call", { cmd: "get_library", args: {} });
-  const saved = localStorage.getItem(STORE);
+  try { doc = await invoke("doc_info"); native = true; } catch { native = false; }
+  const saved = native ? null : localStorage.getItem(STORE);
   let loaded = false;
   if (saved) {
     try { await api("load", { project: JSON.parse(saved), fresh: true }); loaded = true; } catch { localStorage.removeItem(STORE); }
