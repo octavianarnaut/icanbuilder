@@ -1,0 +1,18 @@
+:root { color-scheme: light dark; --fg: #111; --bg: #f4f4f5; --panel: #fff; --grid: rgba(0,0,0,.07); --key: rgba(56,120,255,.35); }
+@media (prefers-color-scheme: dark) { :root { --fg: #f2f2f2; --bg: #18181b; --panel: #232327; --grid: rgba(255,255,255,.07); --key: rgba(110,160,255,.4); } }
+* { box-sizing: border-box; }
+body { margin: 0; height: 100vh; display: flex; background: var(--bg); color: var(--fg); font: 13px system-ui, sans-serif; }
+.tools { width: 120px; padding: 16px 12px; display: flex; flex-direction: column; gap: 8px; }
+.tools button { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border: 1px solid transparent; border-radius: 8px; background: var(--panel); color: inherit; font: inherit; cursor: pointer; }
+.tools button:hover { border-color: var(--key); }
+.tools svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+main { flex: 1; display: flex; align-items: center; justify-content: center; gap: 24px; }
+#canvas { background: var(--panel); border-radius: 4px; box-shadow: 0 1px 3px rgba(0,0,0,.12); }
+.grid line, .keylines * { fill: none; vector-effect: non-scaling-stroke; stroke-width: 1px; }
+.grid line { stroke: var(--grid); }
+.keylines * { stroke: var(--key); stroke-dasharray: 3 3; }
+.icon { fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.preview { display: flex; flex-direction: column; align-items: center; gap: 16px; }
+.p { display: flex; }
+#p1 svg { width: 24px; height: 24px; }
+#p2 svg { width: 48px; height: 48px; }
