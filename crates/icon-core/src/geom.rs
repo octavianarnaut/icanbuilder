@@ -13,9 +13,9 @@ pub const fn pt(x: f64, y: f64) -> Pt {
 }
 
 impl Pt {
-    fn sub(self, o: Pt) -> Pt { pt(self.x - o.x, self.y - o.y) }
-    fn add(self, o: Pt) -> Pt { pt(self.x + o.x, self.y + o.y) }
-    fn mul(self, k: f64) -> Pt { pt(self.x * k, self.y * k) }
+    pub fn sub(self, o: Pt) -> Pt { pt(self.x - o.x, self.y - o.y) }
+    pub fn add(self, o: Pt) -> Pt { pt(self.x + o.x, self.y + o.y) }
+    pub fn mul(self, k: f64) -> Pt { pt(self.x * k, self.y * k) }
     fn dot(self, o: Pt) -> f64 { self.x * o.x + self.y * o.y }
     fn len(self) -> f64 { self.dot(self).sqrt() }
     pub fn dist(self, o: Pt) -> f64 { self.sub(o).len() }
@@ -240,6 +240,184 @@ pub fn knockout(path: &Path, cutters: &[Seg], clearance: f64) -> Option<Vec<Path
             .filter(|p| p.len() >= MIN_PIECE)
             .collect(),
     )
+}
+
+/// Axis-aligned box.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+pub struct Bbox {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+impl Bbox {
+    pub fn empty() -> Bbox {
+        Bbox { x: f64::INFINITY, y: f64::INFINITY, w: f64::NEG_INFINITY, h: f64::NEG_INFINITY }
+    }
+    pub fn is_empty(&self) -> bool {
+        !self.x.is_finite()
+    }
+    pub fn add_pt(&mut self, p: Pt) {
+        if self.is_empty() {
+            *self = Bbox { x: p.x, y: p.y, w: 0.0, h: 0.0 };
+            return;
+        }
+        let (x1, y1) = ((self.x + self.w).max(p.x), (self.y + self.h).max(p.y));
+        self.x = self.x.min(p.x);
+        self.y = self.y.min(p.y);
+        self.w = x1 - self.x;
+        self.h = y1 - self.y;
+    }
+    pub fn union(&mut self, o: Bbox) {
+        if o.is_empty() {
+            return;
+        }
+        self.add_pt(pt(o.x, o.y));
+        self.add_pt(pt(o.x + o.w, o.y + o.h));
+    }
+    pub fn center(&self) -> Pt {
+        pt(self.x + self.w / 2.0, self.y + self.h / 2.0)
+    }
+}
+
+impl Path {
+    pub fn bbox(&self) -> Bbox {
+        let mut b = Bbox::empty();
+        for s in &self.segs {
+            let n = if matches!(s, Seg::Line(..)) { 1 } else { 64 };
+            for k in 0..=n {
+                b.add_pt(s.at(k as f64 / n as f64));
+            }
+        }
+        b
+    }
+}
+
+/// Parses SVG path data into centerline paths. Supports M L H V A Z (absolute
+/// and relative). Arcs must be circular (rx is used for both radii).
+pub fn parse_d(d: &str) -> Vec<Path> {
+    #[derive(Debug)]
+    enum Tok { Cmd(char), Num(f64) }
+    let mut toks = vec![];
+    let b = d.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i] as char;
+        if c.is_ascii_alphabetic() {
+            toks.push(Tok::Cmd(c));
+            i += 1;
+        } else if c == '-' || c == '+' || c == '.' || c.is_ascii_digit() {
+            let start = i;
+            i += 1;
+            let mut dot = c == '.';
+            while i < b.len() {
+                let ch = b[i] as char;
+                if ch.is_ascii_digit() { i += 1; }
+                else if ch == '.' && !dot { dot = true; i += 1; }
+                else { break; }
+            }
+            toks.push(Tok::Num(d[start..i].parse().unwrap_or(0.0)));
+        } else {
+            i += 1;
+        }
+    }
+
+    let mut out: Vec<Path> = vec![];
+    let mut cur = Path { segs: vec![], closed: false };
+    let (mut p, mut start) = (pt(0.0, 0.0), pt(0.0, 0.0));
+    let mut k = 0;
+    let mut cmd = 'M';
+    let flush = |cur: &mut Path, out: &mut Vec<Path>| {
+        if !cur.segs.is_empty() {
+            out.push(std::mem::replace(cur, Path { segs: vec![], closed: false }));
+        }
+    };
+    while k < toks.len() {
+        if let Tok::Cmd(c) = toks[k] {
+            cmd = c;
+            k += 1;
+            if c == 'Z' || c == 'z' {
+                if p.dist(start) > 1e-9 {
+                    cur.segs.push(Seg::Line(p, start));
+                }
+                cur.closed = true;
+                p = start;
+                flush(&mut cur, &mut out);
+                continue;
+            }
+        }
+        let arity = match cmd.to_ascii_uppercase() { 'H' | 'V' => 1, 'A' => 7, _ => 2 };
+        let nums: Vec<f64> = toks[k..].iter().take(arity).map_while(|t| match t { Tok::Num(n) => Some(*n), _ => None }).collect();
+        if nums.len() < arity {
+            k += nums.len().max(1);
+            continue;
+        }
+        k += arity;
+        let rel = cmd.is_ascii_lowercase();
+        let base = if rel { p } else { pt(0.0, 0.0) };
+        match cmd.to_ascii_uppercase() {
+            'M' => {
+                flush(&mut cur, &mut out);
+                p = base.add(pt(nums[0], nums[1]));
+                start = p;
+                cmd = if rel { 'l' } else { 'L' };
+            }
+            'L' => {
+                let q = base.add(pt(nums[0], nums[1]));
+                cur.segs.push(Seg::Line(p, q));
+                p = q;
+            }
+            'H' => {
+                let q = pt(if rel { p.x + nums[0] } else { nums[0] }, p.y);
+                cur.segs.push(Seg::Line(p, q));
+                p = q;
+            }
+            'V' => {
+                let q = pt(p.x, if rel { p.y + nums[0] } else { nums[0] });
+                cur.segs.push(Seg::Line(p, q));
+                p = q;
+            }
+            'A' => {
+                let q = base.add(pt(nums[5], nums[6]));
+                if let Some(seg) = arc_from_endpoints(p, q, nums[0].abs(), nums[3] != 0.0, nums[4] != 0.0) {
+                    cur.segs.push(seg);
+                }
+                p = q;
+            }
+            _ => {}
+        }
+    }
+    flush(&mut cur, &mut out);
+    out
+}
+
+/// SVG endpoint arc to a center arc (circular, no rotation).
+fn arc_from_endpoints(p1: Pt, p2: Pt, r: f64, large: bool, sweep: bool) -> Option<Seg> {
+    if p1.dist(p2) < 1e-9 || r < 1e-9 {
+        return None;
+    }
+    let h = p1.sub(p2).mul(0.5);
+    let mut r = r;
+    let lambda = h.dot(h) / (r * r);
+    if lambda > 1.0 {
+        r *= lambda.sqrt();
+    }
+    let num = (r * r * r * r - r * r * h.y * h.y - r * r * h.x * h.x).max(0.0);
+    let den = r * r * h.y * h.y + r * r * h.x * h.x;
+    let mut coef = (num / den).sqrt();
+    if large == sweep {
+        coef = -coef;
+    }
+    let cp = pt(coef * h.y, -coef * h.x);
+    let mid = p1.add(p2).mul(0.5);
+    let c = cp.add(mid);
+    let a1 = (h.y - cp.y).atan2(h.x - cp.x);
+    let a2 = (-h.y - cp.y).atan2(-h.x - cp.x);
+    let mut d = a2 - a1;
+    if !sweep && d > 0.0 { d -= TAU; }
+    if sweep && d < 0.0 { d += TAU; }
+    Some(Seg::Arc { c, r, a0: a1, sweep: d })
 }
 
 pub fn fmt(v: f64) -> String {

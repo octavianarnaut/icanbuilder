@@ -1,17 +1,10 @@
-//! Built-in primitives. Each is parametric: a direction and a size step.
-//! Templates are drawn in 24-unit icon space around the center (12, 12),
-//! pointing up; other directions are exact quarter turns.
+//! Built-in sources. Each is drawn once on a 24-unit grid (2-unit padding,
+//! Lucide's keylines) as lines, circular arcs, circles and rounded rects.
+//! Nodes never size or place them: that's a per-canvas tweak.
 
-use crate::geom::{pt, Path, Pt};
-use crate::Outline;
+use crate::geom::{self, pt, Bbox, Seg};
+use crate::Part;
 use serde::Serialize;
-
-pub const CENTER: Pt = pt(12.0, 12.0);
-/// Size steps go down by at most this much from the default span.
-pub const MIN_SIZE: i32 = -4;
-/// Largest span any primitive can reach, in icon units.
-pub const MAX_SPAN: f64 = 22.0;
-pub const SIZE_STEP: i32 = 2;
 
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct Category {
@@ -20,142 +13,95 @@ pub struct Category {
 }
 
 pub const CATEGORIES: &[Category] = &[
-    Category { id: "base", name: "Base" },
+    Category { id: "primitives", name: "Primitives" },
     Category { id: "symbols", name: "Symbols" },
 ];
 
-/// Which directions a primitive supports. Directions are octants:
-/// 0 up, 1 up-right, 2 right, 3 down-right, 4 down, 5 down-left, 6 left, 7 up-left.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Directions {
-    None,
-    /// Vertical (0) or horizontal (2).
-    Two,
-    Four,
-    Eight,
-}
-
-impl Directions {
-    pub fn allowed(self) -> Vec<u8> {
-        match self {
-            Directions::None => vec![0],
-            Directions::Two => vec![0, 2],
-            Directions::Four => vec![0, 2, 4, 6],
-            Directions::Eight => (0..8).collect(),
-        }
-    }
-}
-
-type Lines = &'static [&'static [(f64, f64)]];
-
+/// One drawing instruction. A rect's `rx` of 2 means "the family corner
+/// radius"; 1 means half of it (small shapes), 0 means square corners.
 #[derive(Debug, Clone, Copy)]
-enum Kind {
-    Square { rx: f64 },
-    Circle,
-    /// Polylines pointing up, and optionally a diagonal variant pointing up-right.
-    Lines { up: Lines, diag: Option<Lines> },
+pub enum Item {
+    Rect(f64, f64, f64, f64, f64),
+    Circle(f64, f64, f64),
+    D(&'static str),
 }
+use Item::*;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Primitive {
     pub id: &'static str,
     pub name: &'static str,
     pub category: &'static str,
-    pub directions: Directions,
-    pub default_direction: u8,
-    /// Default extent in icon units; size steps add to this.
-    pub span: f64,
-    kind: Kind,
+    pub items: &'static [Item],
 }
 
 impl Primitive {
-    pub fn max_size(&self) -> i32 {
-        (((MAX_SPAN - self.span) as i32) / SIZE_STEP) * SIZE_STEP
-    }
-
-    pub fn clamp_size(&self, size: i32) -> i32 {
-        let s = (size as f64 / SIZE_STEP as f64).round() as i32 * SIZE_STEP;
-        s.clamp(MIN_SIZE, self.max_size())
-    }
-
-    pub fn clamp_direction(&self, d: u8) -> u8 {
-        let allowed = self.directions.allowed();
-        if allowed.contains(&(d % 8)) { d % 8 } else { self.default_direction }
-    }
-
-    /// Geometry centered on the icon, before the shape's offset.
-    pub fn outline(&self, direction: u8, size: i32) -> Outline {
-        let span = self.span + self.clamp_size(size) as f64;
-        let k = span / self.span;
-        let d = self.clamp_direction(direction);
-        match self.kind {
-            Kind::Square { rx } => {
-                let x = CENTER.x - span / 2.0;
-                Outline::Rect { x, y: CENTER.y - span / 2.0, w: span, h: span, rx }
-            }
-            Kind::Circle => Outline::Circle { c: CENTER, r: span / 2.0 },
-            Kind::Lines { up, diag } => {
-                let (tpl, quarters) = match diag {
-                    Some(dg) if d % 2 == 1 => (dg, (d - 1) / 2),
-                    _ => (up, d / 2),
-                };
-                Outline::Lines(
-                    tpl.iter()
-                        .map(|line| {
-                            let pts: Vec<Pt> = line
-                                .iter()
-                                .map(|&(x, y)| pt(x, y).rotate(CENTER, quarters).scale(CENTER, k))
-                                .collect();
-                            Path::polyline(&pts)
-                        })
-                        .collect(),
-                )
+    /// Geometry on the 24 grid; rect radii are still template values.
+    pub fn parts(&self) -> Vec<Part> {
+        let mut out = vec![];
+        for it in self.items {
+            match *it {
+                Rect(x, y, w, h, rx) => out.push(Part::Rect { x, y, w, h, rx }),
+                Circle(cx, cy, r) => out.push(Part::Circle { c: pt(cx, cy), r }),
+                D(d) => out.extend(geom::parse_d(d).into_iter().map(Part::Path)),
             }
         }
+        out
+    }
+
+    /// Only shapes without curves (rects and straight lines) may stretch
+    /// on one axis; anything round scales uniformly so it stays round.
+    pub fn stretchable(&self) -> bool {
+        self.parts().iter().all(|p| match p {
+            Part::Rect { .. } => true,
+            Part::Circle { .. } => false,
+            Part::Path(path) => path.segs.iter().all(|s| matches!(s, Seg::Line(..))),
+        })
+    }
+
+    pub fn bbox(&self) -> Bbox {
+        let mut b = Bbox::empty();
+        for p in self.parts() {
+            b.union(p.bbox());
+        }
+        b
     }
 }
 
+const fn prim(id: &'static str, name: &'static str, category: &'static str, items: &'static [Item]) -> Primitive {
+    Primitive { id, name, category, items }
+}
+
+/// Primitives are the most frequent Lucide bases (by family size); symbols are
+/// small glyphs that usually sit inside or on a corner of a primitive.
 pub const PRIMITIVES: &[Primitive] = &[
+    prim("square", "Square", "primitives", &[Rect(3.0, 3.0, 18.0, 18.0, 2.0)]),
     // Optical sizing: the circle (d=20) is larger than the square (18).
-    Primitive { id: "square", name: "Square", category: "base", directions: Directions::None, default_direction: 0, span: 18.0, kind: Kind::Square { rx: 2.0 } },
-    Primitive { id: "circle", name: "Circle", category: "base", directions: Directions::None, default_direction: 0, span: 20.0, kind: Kind::Circle },
-    Primitive {
-        id: "arrow", name: "Arrow", category: "symbols", directions: Directions::Eight, default_direction: 2, span: 14.0,
-        kind: Kind::Lines {
-            up: &[&[(12.0, 19.0), (12.0, 5.0)], &[(5.0, 12.0), (12.0, 5.0), (19.0, 12.0)]],
-            diag: Some(&[&[(7.0, 17.0), (17.0, 7.0)], &[(7.0, 7.0), (17.0, 7.0), (17.0, 17.0)]]),
-        },
-    },
-    Primitive {
-        id: "chevron", name: "Chevron", category: "symbols", directions: Directions::Four, default_direction: 2, span: 12.0,
-        kind: Kind::Lines { up: &[&[(6.0, 15.0), (12.0, 9.0), (18.0, 15.0)]], diag: None },
-    },
-    Primitive {
-        id: "chevrons", name: "Double chevron", category: "symbols", directions: Directions::Four, default_direction: 2, span: 12.0,
-        kind: Kind::Lines { up: &[&[(7.0, 11.0), (12.0, 6.0), (17.0, 11.0)], &[(7.0, 18.0), (12.0, 13.0), (17.0, 18.0)]], diag: None },
-    },
-    Primitive {
-        id: "two-way", name: "Two-way arrow", category: "symbols", directions: Directions::Two, default_direction: 2, span: 18.0,
-        kind: Kind::Lines {
-            up: &[
-                &[(3.0, 8.0), (7.0, 4.0), (11.0, 8.0)], &[(7.0, 4.0), (7.0, 20.0)],
-                &[(13.0, 16.0), (17.0, 20.0), (21.0, 16.0)], &[(17.0, 20.0), (17.0, 4.0)],
-            ],
-            diag: None,
-        },
-    },
-    Primitive {
-        id: "move", name: "Move", category: "symbols", directions: Directions::None, default_direction: 0, span: 20.0,
-        kind: Kind::Lines {
-            up: &[
-                &[(12.0, 2.0), (12.0, 22.0)], &[(2.0, 12.0), (22.0, 12.0)],
-                &[(9.0, 5.0), (12.0, 2.0), (15.0, 5.0)], &[(9.0, 19.0), (12.0, 22.0), (15.0, 19.0)],
-                &[(5.0, 9.0), (2.0, 12.0), (5.0, 15.0)], &[(19.0, 9.0), (22.0, 12.0), (19.0, 15.0)],
-            ],
-            diag: None,
-        },
-    },
+    prim("circle", "Circle", "primitives", &[Circle(12.0, 12.0, 10.0)]),
+    prim("screen", "Wide rect", "primitives", &[Rect(2.0, 5.0, 20.0, 14.0, 2.0)]),
+    prim("page", "Tall rect", "primitives", &[Rect(5.0, 2.0, 14.0, 20.0, 2.0)]),
+    prim("file", "File", "primitives", &[D("M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"), D("M14 2v6h6")]),
+    prim("folder", "Folder", "primitives", &[D("M4 20h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-8L10 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2z")]),
+    prim("user", "User", "primitives", &[Circle(12.0, 8.0, 4.0), D("M5 21a7 7 0 0 1 14 0")]),
+    prim("message", "Message", "primitives", &[D("M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H8l-5 4z")]),
+    prim("calendar", "Calendar", "primitives", &[Rect(3.0, 4.0, 18.0, 18.0, 2.0), D("M3 10h18"), D("M8 2v4"), D("M16 2v4")]),
+    prim("shield", "Shield", "primitives", &[D("M12 2l8 3.5V11a13 13 0 0 1-8 11a13 13 0 0 1-8-11V5.5z")]),
+    prim("mail", "Mail", "primitives", &[Rect(2.0, 4.0, 20.0, 16.0, 2.0), D("M2 7l10 6l10-6")]),
+    prim("monitor", "Monitor", "primitives", &[Rect(2.0, 3.0, 20.0, 14.0, 2.0), D("M8 21h8"), D("M12 17v4")]),
+    prim("house", "House", "primitives", &[D("M3 10l9-7l9 7v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"), D("M9 21v-6h6v6")]),
+    prim("clock", "Clock", "primitives", &[Circle(12.0, 12.0, 10.0), D("M12 6v6l4 2")]),
+    // Symbols: no arrows this round.
+    prim("cloud", "Cloud", "symbols", &[D("M7 19a4.5 4.5 0 1 1 0.08-9a6 6 0 0 1 11.91 1.29a4 4 0 0 1-1.49 7.71z")]),
+    prim("users", "Users", "symbols", &[Circle(9.0, 8.0, 4.0), D("M2 21a7 7 0 0 1 14 0"), D("M16 4.3a4 4 0 0 1 0 7.4"), D("M18.5 14.5a7 7 0 0 1 3.5 6.5")]),
+    prim("heart", "Heart", "symbols", &[D("M12 20l-7.5-7.5a4.6 4.6 0 0 1 7.5-5.4a4.6 4.6 0 0 1 7.5 5.4z")]),
+    prim("zap", "Zap", "symbols", &[D("M13 2L4 14h7l-1 8l9-12h-7z")]),
+    prim("search", "Search", "symbols", &[Circle(11.0, 11.0, 5.0), D("M14.5 14.5L18 18")]),
+    prim("plus", "Plus", "symbols", &[D("M12 7v10"), D("M7 12h10")]),
+    prim("minus", "Minus", "symbols", &[D("M7 12h10")]),
+    prim("check", "Check", "symbols", &[D("M7 12l3 3l7-7")]),
+    prim("x", "X", "symbols", &[D("M8 8l8 8"), D("M16 8l-8 8")]),
+    prim("slash", "Off slash", "symbols", &[D("M2 2l20 20")]),
+    prim("dot", "Dot", "symbols", &[D("M12 12h.01")]),
 ];
 
 pub fn get(id: &str) -> Option<&'static Primitive> {

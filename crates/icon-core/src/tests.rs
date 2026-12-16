@@ -3,166 +3,142 @@ use geom::pt;
 
 const HEAD: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">"#;
 
-fn ws_with(prims: &[&str]) -> (Workspace, u32, Vec<u32>) {
-    let mut w = Workspace::new();
-    let a = w.artboards[0].id;
-    let ids = prims.iter().map(|p| w.add_shape(a, p).unwrap()).collect();
-    (w, a, ids)
+/// One input straight into an output.
+fn single(src: &str) -> (Project, u32, u32) {
+    let mut p = Project::empty();
+    let i = p.add_node(NodeKind::Input { source: src.into() }, 0.0, 0.0).unwrap();
+    let o = p.add_node(NodeKind::Output, 0.0, 0.0).unwrap();
+    let c = p.connect(i, o, 0).unwrap();
+    (p, i, c)
 }
 
-fn svg(w: &Workspace, a: u32) -> String {
-    w.export_svg(a).unwrap()
-}
-
-#[test]
-fn artboards() {
-    let mut w = Workspace::new();
-    assert_eq!(w.artboards.len(), 1);
-    w.add_artboard();
-    assert_eq!(w.artboards[1].name, "Icon 2");
-    let id = w.artboards[1].id;
-    w.rename_artboard(id, "  Weather ").unwrap();
-    w.rename_artboard(id, "   ").unwrap(); // blank names are ignored
-    assert_eq!(w.artboards[1].name, "Weather");
-}
-
-#[test]
-fn base_primitives_use_lucide_defaults() {
-    let (w, a, _) = ws_with(&["square"]);
-    assert_eq!(svg(&w, a), format!(r#"{HEAD}<rect x="3" y="3" width="18" height="18" rx="2"/></svg>"#));
-    let (w, a, _) = ws_with(&["circle"]);
-    assert_eq!(svg(&w, a), format!(r#"{HEAD}<circle cx="12" cy="12" r="10"/></svg>"#));
+/// base − cutter into an output.
+fn subtract(base: &str, cutter: &str) -> (Project, [u32; 3], u32) {
+    let mut p = Project::empty();
+    let a = p.add_node(NodeKind::Input { source: base.into() }, 0.0, 0.0).unwrap();
+    let b = p.add_node(NodeKind::Input { source: cutter.into() }, 0.0, 0.0).unwrap();
+    let s = p.add_node(NodeKind::Subtract { gap: DEFAULT_GAP }, 0.0, 0.0).unwrap();
+    let o = p.add_node(NodeKind::Output, 0.0, 0.0).unwrap();
+    p.connect(a, s, 0).unwrap();
+    p.connect(b, s, 1).unwrap();
+    let c = p.connect(s, o, 0).unwrap();
+    (p, [a, b, s], c)
 }
 
 #[test]
-fn layer_names_count_up() {
-    let (w, _, _) = ws_with(&["circle", "chevron", "circle"]);
-    let names: Vec<_> = w.artboards[0].layers.iter().map(|l| l.name.as_str()).collect();
-    assert_eq!(names, ["Circle", "Chevron", "Circle 2"]);
+fn primitives_use_lucide_keylines() {
+    let (p, _, c) = single("square");
+    assert_eq!(p.export_svg(c).unwrap(), format!(r#"{HEAD}<rect x="3" y="3" width="18" height="18" rx="2"/></svg>"#));
+    let (p, _, c) = single("circle");
+    assert_eq!(p.export_svg(c).unwrap(), format!(r#"{HEAD}<circle cx="12" cy="12" r="10"/></svg>"#));
 }
 
 #[test]
-fn chevron_directions_are_quarter_turns() {
-    let (mut w, a, ids) = ws_with(&["chevron"]);
-    assert!(svg(&w, a).contains(r#"d="M9 6L15 12L9 18""#)); // default: right
-    w.set_direction(a, ids[0], 6).unwrap();
-    assert!(svg(&w, a).contains(r#"d="M15 18L9 12L15 6""#)); // left
-    w.set_direction(a, ids[0], 1).unwrap(); // diagonal not supported
-    assert!(svg(&w, a).contains(r#"d="M9 6L15 12L9 18""#));
+fn every_source_parses_and_stays_in_the_live_area() {
+    for src in library::PRIMITIVES {
+        let b = src.bbox();
+        assert!(!b.is_empty(), "{} is empty", src.id);
+        assert!(b.x >= 1.9 && b.y >= 1.9 && b.x + b.w <= 22.1 && b.y + b.h <= 22.1, "{} out of bounds: {b:?}", src.id);
+        let (p, _, c) = single(src.id);
+        assert!(p.export_svg(c).unwrap().len() > HEAD.len(), "{} renders nothing", src.id);
+    }
 }
 
 #[test]
-fn arrow_has_diagonals() {
-    let (mut w, a, ids) = ws_with(&["arrow"]);
-    w.set_direction(a, ids[0], 1).unwrap();
-    assert!(svg(&w, a).contains(r#"d="M7 17L17 7""#));
+fn arcs_parse_to_the_right_center() {
+    let paths = geom::parse_d("M5 21a7 7 0 0 1 14 0");
+    let Seg::Arc { c, r, sweep, .. } = paths[0].segs[0] else { panic!() };
+    assert!((c.x - 12.0).abs() < 1e-9 && (c.y - 21.0).abs() < 1e-9 && (r - 7.0).abs() < 1e-9);
+    assert!(sweep > 0.0);
+    // Clockwise from the left goes over the top.
+    assert!((paths[0].segs[0].at(0.5).y - 14.0).abs() < 1e-9);
 }
 
 #[test]
-fn size_steps_by_two_and_floors_at_minus_four() {
-    let (mut w, a, ids) = ws_with(&["chevron"]);
-    w.set_size(a, ids[0], -10).unwrap();
-    assert!(svg(&w, a).contains(r#"d="M10 8L14 12L10 16""#));
-    w.set_size(a, ids[0], 99).unwrap();
-    let LayerKind::Shape(s) = &w.artboards[0].layers[0].kind else { panic!() };
-    assert_eq!(s.size, 10); // capped at span 22
+fn subtract_cuts_the_base_with_the_cutter() {
+    let (mut p, [a, b, _], c) = subtract("folder", "plus");
+    p.set_box(c, b, 14.0, 14.0, 8.0, 8.0).unwrap();
+    let v = p.view();
+    let folder = v.canvases[0].render.iter().find(|r| r.shape == a).unwrap();
+    let Element::Path { d } = &folder.elements[0] else { panic!() };
+    assert!(!d.ends_with('Z'), "folder got a gap: {d}");
+    let plus = v.canvases[0].render.iter().find(|r| r.shape == b).unwrap();
+    assert_eq!(plus.elements.len(), 2, "cutter stays whole");
+    // Hiding the cutter on this canvas turns the cut off.
+    p.set_hidden(c, b, true);
+    assert_eq!(p.view().canvases[0].render.len(), 1);
 }
 
 #[test]
-fn moves_snap_to_grid() {
-    let (mut w, a, ids) = ws_with(&["arrow"]);
-    w.move_layers(a, &ids, 2.4, -3.6).unwrap();
-    let LayerKind::Shape(s) = &w.artboards[0].layers[0].kind else { panic!() };
-    assert_eq!((s.x, s.y), (2.0, -4.0));
+fn swapping_a_source_keeps_tweaks_on_every_canvas() {
+    let mut p = Project::sample();
+    let folder = p.nodes.iter().find(|n| n.name == "Folder").unwrap().id;
+    let before: Vec<_> = p.view().canvases.iter().map(|c| c.boxes.iter().find(|b| b.node != folder).unwrap().bbox).collect();
+    p.swap_source(folder, "file").unwrap();
+    let v = p.view();
+    assert_eq!(v.canvases.len(), 3);
+    assert_eq!(v.canvases.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["file-plus", "file-check", "file-search"]);
+    let after: Vec<_> = v.canvases.iter().map(|c| c.boxes.iter().find(|b| b.node != folder).unwrap().bbox).collect();
+    assert_eq!(before, after, "badges stay where they were tweaked");
+    assert_eq!(p.node(folder).unwrap().name, "File");
 }
 
 #[test]
-fn loose_layers_never_cut_each_other() {
-    let (mut w, a, ids) = ws_with(&["circle", "arrow"]);
-    w.move_layers(a, &ids[1..], -6.0, 0.0).unwrap();
-    assert!(svg(&w, a).contains("<circle"), "no Boolean, no gap");
+fn each_output_connection_is_a_canvas() {
+    let mut p = Project::sample();
+    assert_eq!(p.view().canvases.len(), 3);
+    let first = p.view().canvases[0].id;
+    p.disconnect(first).unwrap();
+    assert_eq!(p.view().canvases.len(), 2);
 }
 
 #[test]
-fn subtract_boolean_cuts_lower_with_upper() {
-    let (mut w, a, ids) = ws_with(&["circle", "arrow"]);
-    w.move_layers(a, &ids[1..], -6.0, 0.0).unwrap();
-    let b = w.make_boolean(a, ids[1], ids[0]).unwrap(); // selection order doesn't matter
-    let layers = &w.artboards[0].layers;
-    assert_eq!(layers.len(), 1);
-    assert_eq!(layers[0].id, b);
-    let render = w.artboards[0].render(&w.style);
-    let circle = render.iter().find(|r| r.shape == ids[0]).unwrap();
-    assert!(circle.elements.iter().all(|e| matches!(e, Element::Path { .. })), "circle got gaps");
-    let arrow = render.iter().find(|r| r.shape == ids[1]).unwrap();
-    assert_eq!(arrow.elements.len(), 2, "cutter stays whole");
-
-    // Swapping makes the circle the cutter: now the arrow is cut instead.
-    w.swap_boolean(a, b).unwrap();
-    assert!(svg(&w, a).contains("<circle"));
-
-    // Hiding the cutter turns the cut off, like disabling a Boolean child.
-    w.swap_boolean(a, b).unwrap();
-    w.set_visible(a, ids[1], false).unwrap();
-    assert!(svg(&w, a).contains("<circle") && !svg(&w, a).contains("<path"));
-
-    // Releasing gives back the two untouched layers.
-    w.set_visible(a, ids[1], true).unwrap();
-    w.release_boolean(a, b).unwrap();
-    assert_eq!(w.artboards[0].layers.iter().map(|l| l.id).collect::<Vec<_>>(), ids);
-    assert!(svg(&w, a).contains("<circle"));
+fn connect_rules() {
+    let (mut p, [a, _, s], _) = subtract("circle", "plus");
+    assert_eq!(p.connect(s, a, 0), Err(Error::BadPort), "inputs take no inputs");
+    assert_eq!(p.connect(a, s, 2), Err(Error::BadPort));
+    let s2 = p.add_node(NodeKind::Union, 0.0, 0.0).unwrap();
+    p.connect(s, s2, 0).unwrap();
+    assert_eq!(p.connect(s2, s, 0), Err(Error::Cycle));
+    // Connecting into a used port replaces the old connection.
+    let n = p.edges.len();
+    p.connect(a, s2, 0).unwrap();
+    assert_eq!(p.edges.len(), n);
 }
 
 #[test]
-fn gap_setting_changes_clearance() {
-    let (mut w, a, ids) = ws_with(&["circle", "chevron"]);
-    w.move_layers(a, &ids[1..], -5.0, 0.0).unwrap();
-    let b = w.make_boolean(a, ids[0], ids[1]).unwrap();
-    let path_len = |w: &Workspace| svg(w, a).len();
-    w.set_boolean(a, b, BoolOp::Subtract, 0.0).unwrap();
-    let small = path_len(&w);
-    w.set_boolean(a, b, BoolOp::Subtract, 6.0).unwrap();
-    assert_ne!(small, path_len(&w));
+fn moves_are_relative_to_the_canvas() {
+    let (mut p, i, c) = single("circle");
+    p.move_layers(c, &[i], 2.4, -3.6).unwrap();
+    assert!(p.export_svg(c).unwrap().contains(r#"<circle cx="14" cy="8" r="10"/>"#));
+    // At 48px the same tweak lands in the same relative spot.
+    p.set_settings(Settings { size: 48.0, ..Settings::default() });
+    assert!(p.export_svg(c).unwrap().contains(r#"<circle cx="28" cy="16" r="20"/>"#));
 }
 
 #[test]
-fn nested_boolean_acts_as_one_operand() {
-    // Two strokes cut a square together: (square − chevron) − arrow.
-    let (mut w, a, ids) = ws_with(&["square", "chevron", "arrow"]);
-    w.move_layers(a, &ids[1..2], -8.0, 0.0).unwrap();
-    w.move_layers(a, &ids[2..3], 8.0, 0.0).unwrap();
-    let inner = w.make_boolean(a, ids[0], ids[1]).unwrap();
-    let outer = w.make_boolean(a, inner, ids[2]).unwrap();
-    assert_eq!(w.artboards[0].layers.len(), 1);
-    let render = w.artboards[0].render(&w.style);
-    let square = render.iter().find(|r| r.shape == ids[0]).unwrap();
-    assert!(square.elements.len() >= 2, "cut on both sides: {:?}", square.elements);
+fn resize_keeps_round_shapes_round_and_has_a_minimum() {
+    let (mut p, i, c) = single("circle");
+    p.set_box(c, i, 2.0, 2.0, 10.0, 4.0).unwrap();
+    let b = p.view().canvases[0].boxes[0].bbox;
+    assert!((b.w - b.h).abs() < 1e-9 && (b.w - 10.0).abs() < 1e-9);
+    p.set_box(c, i, 2.0, 2.0, 0.1, 0.1).unwrap();
+    let b = p.view().canvases[0].boxes[0].bbox;
+    assert!((b.w - MIN_SIDE).abs() < 1e-9, "{b:?}");
 
-    // Moving the outer Boolean moves every shape in it once.
-    w.move_layers(a, &[outer, ids[0]], 1.0, 0.0).unwrap();
-    let Some(Layer { kind: LayerKind::Shape(s), .. }) = w.artboards[0].layer(ids[0]) else { panic!() };
-    assert_eq!(s.x, 1.0);
-
-    // A nested Boolean can't be released into a parent that would get three children.
-    assert_eq!(w.release_boolean(a, inner), Err(Error::NotTopLevel(inner)));
+    // Rects stretch freely and keep the family radius.
+    let (mut p, i, c) = single("square");
+    p.set_box(c, i, 2.0, 6.0, 20.0, 12.0).unwrap();
+    assert!(p.export_svg(c).unwrap().contains(r#"<rect x="2" y="6" width="20" height="12" rx="2"/>"#));
 }
 
 #[test]
-fn deleting_a_child_unwraps_its_boolean() {
-    let (mut w, a, ids) = ws_with(&["circle", "arrow"]);
-    w.make_boolean(a, ids[0], ids[1]).unwrap();
-    w.delete_layer(a, ids[1]).unwrap();
-    let layers = &w.artboards[0].layers;
-    assert_eq!(layers.len(), 1);
-    assert_eq!(layers[0].id, ids[0]);
-}
-
-#[test]
-fn boolean_needs_two_top_level_layers() {
-    let (mut w, a, ids) = ws_with(&["circle", "arrow", "square"]);
-    assert_eq!(w.make_boolean(a, ids[0], ids[0]), Err(Error::NeedTwoTopLevel));
-    w.make_boolean(a, ids[0], ids[1]).unwrap();
-    assert_eq!(w.make_boolean(a, ids[0], ids[2]), Err(Error::NeedTwoTopLevel));
+fn family_settings_apply_everywhere() {
+    let (mut p, _, c) = single("square");
+    p.set_settings(Settings { size: 16.0, stroke: 1.5, radius: 1.0, ..Settings::default() });
+    let svg = p.export_svg(c).unwrap();
+    assert!(svg.contains(r#"width="16" height="16" viewBox="0 0 16 16""#) && svg.contains(r#"stroke-width="1.5""#));
+    assert!(svg.contains(r#"<rect x="2" y="2" width="12" height="12" rx="1"/>"#), "{svg}");
 }
 
 #[test]
@@ -182,11 +158,22 @@ fn gap_leaves_exact_clearance() {
 }
 
 #[test]
-fn errors() {
-    let (mut w, a, ids) = ws_with(&["circle"]);
-    assert_eq!(w.add_shape(a, "nope"), Err(Error::NoPrimitive("nope".into())));
-    assert_eq!(w.add_shape(999, "circle"), Err(Error::NoArtboard(999)));
-    assert_eq!(w.swap_boolean(a, ids[0]), Err(Error::NotABoolean(ids[0])));
-    w.delete_layer(a, ids[0]).unwrap();
-    assert_eq!(w.delete_layer(a, ids[0]), Err(Error::NoLayer(ids[0])));
+fn api_undo_and_merge() {
+    let mut app = api::App::default();
+    let v = app.call("get_project", &serde_json::json!({})).unwrap();
+    let canvas = v["view"]["canvases"][0]["id"].as_u64().unwrap();
+    let node = v["view"]["canvases"][0]["boxes"][0]["node"].as_u64().unwrap();
+    let mv = |m: bool| serde_json::json!({"canvas": canvas, "nodes": [node], "dx": 1, "dy": 0, "merge": m});
+    app.call("move_layers", &mv(false)).unwrap();
+    app.call("move_layers", &mv(true)).unwrap();
+    app.call("move_layers", &mv(true)).unwrap();
+    let after = app.project.clone();
+    app.call("undo", &serde_json::json!({})).unwrap();
+    assert_eq!(app.project, Project::sample(), "a drag undoes in one step");
+    app.call("redo", &serde_json::json!({})).unwrap();
+    assert_eq!(app.project, after);
+    let saved = app.call("save", &serde_json::json!({})).unwrap();
+    app.call("reset", &serde_json::json!({"empty": true})).unwrap();
+    app.call("load", &serde_json::json!({"project": saved})).unwrap();
+    assert_eq!(app.project, after);
 }

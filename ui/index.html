@@ -6,23 +6,57 @@
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
-  <aside id="layers-panel" class="panel left">
-    <header><span id="layers-title">Layers</span>
-      <button id="bool-btn" title="Wrap 2 selected layers in a Boolean (⌘B)" disabled>Boolean</button>
-    </header>
-    <div id="layers"></div>
-  </aside>
-  <main id="board">
-    <div id="world"></div>
-    <div class="hud">
-      <span id="zoom">100%</span>
-      <span class="hint">Space + drag or scroll to pan · ⌘ + scroll or pinch to zoom · ⇧1 fit · R rotate · [ ] size · ⌘B Boolean · ⌫ delete</span>
+  <header id="topbar">
+    <div class="brand">Icon Builder</div>
+    <div class="tools">
+      <button id="undo" class="icon-btn" title="Undo (⌘Z)"><svg viewBox="0 0 24 24"><path d="M9 14L4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-3"/></svg></button>
+      <button id="redo" class="icon-btn" title="Redo (⇧⌘Z)"><svg viewBox="0 0 24 24"><path d="M15 14l5-5-5-5"/><path d="M20 9H9a5 5 0 0 0 0 10h3"/></svg></button>
+      <span class="sep"></span>
+      <button id="file-menu" class="text-btn">File</button>
     </div>
-  </main>
-  <aside id="sidebar" class="panel">
-    <div id="library"></div>
-    <div id="inspector" class="inspector"></div>
-  </aside>
+    <div class="title" id="doc-title">Untitled family</div>
+    <div class="right">
+      <button id="zoom-btn" class="text-btn zoom">100%<svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg></button>
+    </div>
+  </header>
+
+  <div id="app">
+    <aside id="left" class="panel">
+      <section class="pane" id="canvases-pane">
+        <h2>Canvases <span class="count" id="canvas-count"></span></h2>
+        <div id="canvas-list" class="list"></div>
+      </section>
+      <section class="pane grow" id="layers-pane">
+        <h2>Layers <span class="sub" id="layers-sub"></span></h2>
+        <div id="layer-list" class="list"></div>
+      </section>
+    </aside>
+
+    <main id="center">
+      <div id="board" tabindex="-1">
+        <div id="world"></div>
+        <svg id="overlay"></svg>
+        <div id="toast" hidden></div>
+      </div>
+      <div id="split" title="Drag to resize"></div>
+      <div id="nodes" tabindex="-1">
+        <aside id="node-list">
+          <input id="node-search" placeholder="Search nodes" spellcheck="false" />
+          <div id="node-groups"></div>
+        </aside>
+        <div id="graph">
+          <div id="gworld"><svg id="wires"></svg><div id="gnodes"></div></div>
+          <div class="ghint">Drag from a node's right dot to another node's left dot · right-click a node to swap its SVG · ⌫ deletes</div>
+        </div>
+      </div>
+    </main>
+
+    <aside id="right" class="panel">
+      <div id="inspector"></div>
+    </aside>
+  </div>
+
+  <div id="menu" hidden></div>
   <script src="main.js"></script>
 </body>
 </html>
