@@ -104,7 +104,7 @@ const curAsset = () => { const t = trail[trail.length - 1]; return t && t.asset 
 function levelCanvases() {
   const ok = (t) => P.all.some((c) => c.id === levelOf(t) && c.asset === (t.asset != null));
   while (trail.length && !ok(trail[trail.length - 1])) trail.pop();
-  P.icons = P.all.filter((c) => !c.asset);
+  P.icons = P.all.filter((c) => !c.asset).map((c) => ({ ...c, x: 0, y: 0 }));
   const t = trail[trail.length - 1];
   P.canvases = t ? P.all.filter((c) => c.id === levelOf(t)).map((c) => ({ ...c, x: 0, y: 0 })) : P.icons;
 }
@@ -231,6 +231,9 @@ function renderAll() {
   const n = P.icons.length;
   $("doc-title").textContent = `${n} icon${n === 1 ? "" : "s"} · ${S()}px · stroke ${P.settings.stroke} · radius ${P.settings.radius}`;
   $("center").classList.toggle("grid-mode", inGrid());
+  // On the grid, the board floats over the focused cell, so its icon is edited in place.
+  if (inGrid() && board.parentElement !== $("glyphs")) $("glyphs").appendChild(board);
+  if (!inGrid() && board.parentElement !== $("center")) $("center").insertBefore(board, $("split"));
   $("zoom-btn").style.visibility = inGrid() ? "hidden" : "";
   if (inGrid() && area === "board") area = "grid";
   renderBoard();
@@ -366,11 +369,10 @@ function strokeAttrs() {
 function renderBoard() {
   const world = $("world");
   world.replaceChildren();
-  // On the grid the icons are drawn there instead (the node editor stays below).
-  if (inGrid()) { $("overlay").replaceChildren(); return renderGrid(true); }
+  if (inGrid()) renderGrid(true);
   const s = S();
   const lit = leavesUnder(sel);
-  for (const c of P.canvases) {
+  for (const c of inGrid() ? [canvas()].filter(Boolean) : P.canvases) {
     const wrap = document.createElement("div");
     wrap.className = "cv" + (c.id === active ? " active" : "") + (c.id === active && canvasSel ? " sel" : "");
     wrap.dataset.id = c.id;
@@ -405,7 +407,7 @@ function renderBoard() {
     world.appendChild(wrap);
   }
   board.classList.toggle("drawing", tool !== "move");
-  applyView();
+  if (inGrid()) syncGridBoard(); else applyView();
 }
 
 function decorate(wrap, cell) {
@@ -446,6 +448,7 @@ const toScreen = (c, x, y) => ({ x: view.x + (c.x + x) * view.z, y: view.y + (c.
 function toWorld(cx, cy) { const r = board.getBoundingClientRect(); return { x: (cx - r.left - view.x) / view.z, y: (cy - r.top - view.y) / view.z }; }
 function canvasAt(w) {
   const s = S();
+  if (inGrid()) { const c = canvas(); return c && w.x >= 0 && w.x <= s && w.y >= 0 && w.y <= s ? c : null; }
   for (let i = P.canvases.length - 1; i >= 0; i--) {
     const c = P.canvases[i];
     if (w.x >= c.x && w.x <= c.x + s && w.y >= c.y && w.y <= c.y + s) return c;
@@ -782,6 +785,11 @@ board.addEventListener("pointerdown", async (e) => {
   if (cv.id !== active) { sel = []; active = cv.id; }
   canvasSel = false;
   if (!g) {
+    if (inGrid()) {
+      const now = performance.now(), prev = lastDown;
+      lastDown = { t: now, id: "canvas", x: e.clientX, y: e.clientY };
+      if (prev && prev.id === "canvas" && now - prev.t < 450 && Math.hypot(e.clientX - prev.x, e.clientY - prev.y) < 6) { lastDown = null; return enterIcon(cv.id); }
+    }
     if (!e.shiftKey) sel = [];
     renderAll();
     drag = { kind: "marquee", canvas: cv.id, base: [...sel], rect: { x0: e.clientX - board.getBoundingClientRect().left, y0: e.clientY - board.getBoundingClientRect().top } };
@@ -1253,6 +1261,7 @@ async function duplicateSel() {
 // Figma: scroll pans, ⌘/Ctrl + scroll or pinch zooms at the cursor.
 board.addEventListener("wheel", (e) => {
   e.preventDefault();
+  if (inGrid()) { if (!(e.ctrlKey || e.metaKey)) gscroll.scrollTop += e.deltaY; return; }
   const zoom = e.ctrlKey || e.metaKey || (wheelZoom && !e.shiftKey);
   if (zoom) zoomAt(view.z * Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0025)), e.clientX, e.clientY);
   else {
@@ -1264,7 +1273,7 @@ board.addEventListener("wheel", (e) => {
 let gestureBase = 1;
 board.addEventListener("gesturestart", (e) => { e.preventDefault(); gestureBase = e.scale; });
 board.addEventListener("gesturechange", (e) => { e.preventDefault(); zoomAt(view.z * (e.scale / gestureBase), e.clientX, e.clientY); gestureBase = e.scale; });
-new ResizeObserver(() => P && applyView()).observe(board);
+new ResizeObserver(() => P && (inGrid() ? syncGridBoard() : applyView())).observe(board);
 
 function renameInline(nameEl, value, save, cls = "txt") {
   if (!nameEl) return;
@@ -1465,10 +1474,7 @@ function renderLeft() {
   const ll = $("layer-list");
   ll.replaceChildren();
   const c = canvas();
-  $("layers-sub").textContent = c ? c.name : "";
-  if (!c) ll.appendChild(html(`<div class="empty">${inGrid() ? "Click an icon to see its layers." : "Select a canvas."}</div>`));
-  else if (!c.layers.length) ll.appendChild(html(`<div class="empty">${inGrid() ? "Nothing drawn yet. Double-click the icon to draw on it." : "Nothing drawn yet. Pick a tool below the board and draw on the canvas."}</div>`));
-  else {
+  const layerRows = (c, depth0) => {
     const walk = (l, depth) => {
       const isSel = sel.includes(l.node);
       const row = html(`<div class="row ${isSel ? "sel" : ""} ${l.hidden ? "hidden" : ""}">
@@ -1479,18 +1485,40 @@ function renderLeft() {
       row.style.paddingLeft = 12 + depth * 14 + "px";
       row.querySelector(".eye").onclick = (e) => { e.stopPropagation(); run("set_hidden", { id: l.node, hidden: !l.hidden }); };
       row.onclick = (e) => {
-        if (inGrid()) return enterIcon(c.id, [l.node]);
         if (e.shiftKey || e.metaKey) sel = sel.includes(l.node) ? sel.filter((x) => x !== l.node) : [...sel, l.node];
         else sel = [l.node];
         canvasSel = false; area = "board";
         renderAll();
       };
       row.ondblclick = () => renameInline(row.querySelector(".name"), l.name, (v) => run("rename_node", { id: l.node, name: v }));
-      row.oncontextmenu = (e) => { e.preventDefault(); if (!sel.includes(l.node)) { sel = [l.node]; renderAll(); } selectionMenu(e); };
+      row.oncontextmenu = (e) => { e.preventDefault(); if (!sel.includes(l.node)) { sel = [l.node]; canvasSel = false; renderAll(); } selectionMenu(e); };
       ll.appendChild(row);
       l.children.forEach((ch) => walk(ch, depth + 1));
     };
-    c.layers.forEach((l) => walk(l, 0));
+    c.layers.forEach((l) => walk(l, depth0));
+  };
+  if (inGrid()) {
+    // Every icon by name; the clicked one opens into its layers.
+    $("layers-sub").textContent = P.icons.length ? `${P.icons.length} icon${P.icons.length === 1 ? "" : "s"}` : "";
+    if (!P.icons.length) ll.appendChild(html(`<div class="empty">No icons yet. Click + in the grid to add one.</div>`));
+    for (const ic of P.icons) {
+      const open = ic.id === active;
+      const row = html(`<div class="row icon-row ${open && !sel.length ? "sel" : ""} ${open ? "open" : ""}"><span class="caret">${open ? "▾" : "▸"}</span><span class="ico">${ICON.frame}</span><span class="name">${esc(ic.name)}</span></div>`);
+      row.onclick = () => { if (!open || sel.length) focusIcon(ic.id); };
+      row.ondblclick = () => renameInline(row.querySelector(".name"), ic.name, (v) => run("rename_canvas", { canvas: ic.id, name: v }));
+      row.oncontextmenu = (e) => { e.preventDefault(); focusIcon(ic.id); iconMenu(e, canvas(ic.id)); };
+      ll.appendChild(row);
+      if (open) {
+        if (!ic.layers.length) ll.appendChild(html(`<div class="empty" style="padding-left:40px">Nothing drawn yet. Pick a tool below and draw on it.</div>`));
+        layerRows(ic, 1);
+        requestAnimationFrame(() => row.scrollIntoView({ block: "nearest" }));
+      }
+    }
+  } else {
+    $("layers-sub").textContent = c ? c.name : "";
+    if (!c) ll.appendChild(html(`<div class="empty">Select a canvas.</div>`));
+    else if (!c.layers.length) ll.appendChild(html(`<div class="empty">Nothing drawn yet. Pick a tool below the board and draw on the canvas.</div>`));
+    else layerRows(c, 0);
   }
   renderAssets();
 }
@@ -2223,7 +2251,7 @@ function canvasSection(c) {
   btns.querySelector('[data-a="dup"]').onclick = async () => { active = await api("duplicate_canvas", { canvas: c.id }); renderAll(); };
   btns.querySelector('[data-a="del"]').onclick = () => deleteCanvas(c);
   if (inGrid()) {
-    const ed = html(`<button class="btn primary">Edit icon</button>`);
+    const ed = html(`<button class="btn">Open on its own</button>`);
     ed.onclick = () => enterIcon(c.id);
     btns.prepend(ed);
   }
@@ -2447,7 +2475,8 @@ window.addEventListener("keydown", async (e) => {
   const mod = e.metaKey || e.ctrlKey;
   const k = e.key.toLowerCase();
   if (!$("files").hidden) { if (e.key === "Escape") closeFiles(); return; }
-  if (inGrid()) {
+  // On the grid, keys go to the grid unless shapes are selected (or being drawn) on the focused icon.
+  if (inGrid() && !pen && !editPath && !(area === "board" && sel.length)) {
     if (mod && k === "z") { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
     if (mod && k === "y") { e.preventDefault(); redo(); return; }
     if (mod && k === "o") { e.preventDefault(); openFiles(); return; }
@@ -2589,18 +2618,32 @@ function renderGrid(force = false) {
       d.dataset.id = c.id;
       d.dataset.i = i;
       d.title = c.name;
-      d.innerHTML = `<div class="gbox" style="height:${m.cell}px">${focus ? pixelGrid(m.cell * 0.56) : ""}${iconSvg(c)}</div>`;
+      d.innerHTML = `<div class="gbox" style="height:${m.cell}px">${focus ? pixelGrid(m.cell * ART) : ""}${focus ? "" : iconSvg(c)}</div>`;
     }
     frag.appendChild(d);
   }
   gspace.replaceChildren(frag);
   if (gridDrag?.moving) drawDropMark();
+  syncGridBoard();
+}
+
+// Lines the board's view up with the focused cell's canvas.
+const ART = 0.56; // share of a cell the icon's canvas takes (keep in step with --inset in the CSS)
+function syncGridBoard() {
+  if (!inGrid()) return;
+  const i = P.icons.findIndex((c) => c.id === active);
+  const m = gridMetrics();
+  if (i < 0) { view = { x: -1e5, y: -1e5, z: 1 }; return applyView(); }
+  const p = cellPos(i, m), g = gscroll.getBoundingClientRect(), b = board.getBoundingClientRect();
+  const side = m.cell * ART, off = (m.cell - side) / 2;
+  view = { x: g.left - b.left + p.x + off, y: g.top - b.top + p.y - gscroll.scrollTop + off, z: side / S() };
+  applyView();
 }
 
 function focusIcon(id, scrollTo = true) {
   if (active !== id) { sel = []; selEdge = null; scope = null; }
   active = id; canvasSel = true; area = "grid";
-  renderGrid(true); renderLeft(); renderGraph(); renderInspector();
+  renderBoard(); renderLeft(); renderGraph(); renderInspector();
   if (scrollTo) revealIcon(id);
 }
 function revealIcon(id) {
@@ -2624,12 +2667,12 @@ async function addIcon() {
   active = id; sel = []; canvasSel = true;
   renderAll();
   revealIcon(id);
-  toast("New icon added. Double-click it (or press ↵) to draw on it.");
+  toast("New icon added. Pick a tool below and draw on it.");
 }
 
 function iconMenu(e, c) {
   showMenu(e.clientX, e.clientY, [
-    { label: "Edit icon", kb: "↵", action: () => enterIcon(c.id) },
+    { label: "Open on its own", kb: "↵", action: () => enterIcon(c.id) },
     { label: "Rename", action: renameFocused },
     { label: "Duplicate", kb: "⌘D", action: async () => { active = await api("duplicate_canvas", { canvas: c.id }); renderAll(); revealIcon(active); } },
     { label: "Copy SVG", action: async () => { try { await navigator.clipboard.writeText(c.svg); toast("SVG copied"); } catch { toast("Couldn't reach the clipboard"); } } },
@@ -2638,18 +2681,17 @@ function iconMenu(e, c) {
     { label: "Delete icon", kb: "⌫", action: () => deleteCanvas(c) },
   ]);
 }
-// The name lives in the Layers header and the inspector, not on the grid.
+// The name lives in the Layers panel, not on the grid.
 function renameFocused() {
   const c = canvas();
   if (!c) return;
   setLeftTab("canvases");
-  renameInline($("layers-sub"), c.name, (v) => run("rename_canvas", { canvas: c.id, name: v }));
+  renameInline($("layer-list").querySelector(".icon-row.open .name"), c.name, (v) => run("rename_canvas", { canvas: c.id, name: v }));
 }
 
-gscroll.addEventListener("scroll", () => requestAnimationFrame(() => renderGrid()));
+gscroll.addEventListener("scroll", () => requestAnimationFrame(() => { renderGrid(); syncGridBoard(); }));
 new ResizeObserver(() => P && renderGrid(true)).observe(gscroll);
 $("gcols").addEventListener("input", (e) => setCols(+e.target.value));
-$("layers-sub").addEventListener("dblclick", () => { if (inGrid()) renameFocused(); });
 for (const id of ["gcols"]) $(id).addEventListener("keydown", (e) => { if (e.key !== "Tab") { e.stopPropagation(); } if (e.key === "Escape") e.target.blur(); });
 // ⌘ + scroll or a pinch changes how many icons fit in a row.
 let gridWheel = 0;
@@ -2754,6 +2796,11 @@ gscroll.addEventListener("pointerup", endGridDrag);
 gscroll.addEventListener("pointercancel", endGridDrag);
 
 function gridKey(e, mod, k) {
+  // Drawing tools work right on the focused icon.
+  if (!mod && !e.altKey && area !== "nodes") {
+    const t = TOOLS.find((t) => t.key && t.key.toLowerCase() === k);
+    if (t && active) { e.preventDefault(); setTool(t.id); renderInspector(); return; }
+  }
   if (area === "nodes") {
     if (e.key === "Escape") { closeMenu(); sel = []; selEdge = null; renderAll(); return; }
     if (e.key === "Backspace" || e.key === "Delete") {
@@ -2772,7 +2819,7 @@ function gridKey(e, mod, k) {
   const c = canvas();
   if (e.key === "-" || e.key === "_") { e.preventDefault(); setCols(gridCols + 1); return; }
   if (e.key === "=" || e.key === "+") { e.preventDefault(); setCols(gridCols - 1); return; }
-  if (e.key === "Escape") { closeMenu(); return; }
+  if (e.key === "Escape") { closeMenu(); if (tool !== "move") setTool("move"); return; }
   const move = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -gridCols, ArrowDown: gridCols }[e.key];
   if (move) {
     e.preventDefault();
