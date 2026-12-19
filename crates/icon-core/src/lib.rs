@@ -1530,12 +1530,30 @@ impl Project {
                         if b.is_empty() {
                             return lower;
                         }
-                        let (a, t) = (0.5, angle.to_radians().tan());
-                        let m = match face.as_str() {
-                            "left" => Affine::linear_about(b.center(), a, -t * a, 0.0, 1.0),
-                            "right" => Affine::linear_about(b.center(), a, t * a, 0.0, 1.0),
+                        // Every cube edge projects to the same length `s`: the
+                        // receding edges run at ±angle, the upright ones straight down.
+                        // Side faces are placed so that, from the same square as
+                        // the top face, the three faces close into a cube.
+                        let th = angle.to_radians();
+                        let (a, t) = (0.5, th.tan());
+                        let s = a / th.cos();
+                        let (w, h) = (b.w, b.h);
+                        let mut m = match face.as_str() {
+                            "left" => Affine::linear_about(b.center(), a, t * a, 0.0, s),
+                            "right" => Affine::linear_about(b.center(), a, -t * a, 0.0, s),
                             _ => Affine::linear_about(b.center(), a, t * a, -a, t * a),
                         };
+                        match face.as_str() {
+                            "left" => {
+                                m.e += -a * w / 2.0;
+                                m.f += t * a * w / 2.0 + s * h / 2.0;
+                            }
+                            "right" => {
+                                m.e += a * w / 2.0;
+                                m.f += t * a * w / 2.0 + s * h / 2.0;
+                            }
+                            _ => {}
+                        }
                         lower.iter().map(|p| p.mapped(&m)).collect()
                     }
                     NodeKind::Cloner { occlude, gap, reverse, .. } => {

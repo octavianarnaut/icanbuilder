@@ -1859,7 +1859,7 @@ function opSettings(n, sec) {
     if (n.around === "point") sec.appendChild(pair(numField("X", n.cx, (v, s) => set({ cx: v }, s), { step: 0.25 }), numField("Y", n.cy, (v, s) => set({ cy: v }, s), { step: 0.25 })));
   } else if (n.type === "isometric") {
     const set = (patch, s) => scrubbed("set_params", { id: n.id, params: patch }, s);
-    sec.appendChild(html(`<div class="note" style="margin-top:10px">Lays its input onto a face of an isometric cube, about its center. The shapes underneath stay editable.</div>`));
+    sec.appendChild(html(`<div class="note" style="margin-top:10px">Lays its input onto a face of an isometric cube. Every cube edge comes out the same length, so three equal squares in the same spot, set to Top, Left and Right, close into a cube. The shapes underneath stay editable.</div>`));
     sec.appendChild(field("Face", seg([["top", "Top"], ["left", "Left"], ["right", "Right"]], n.face, (v) => set({ face: v }))));
     sec.appendChild(field("Angle", numField("°", n.angle, (v, s) => set({ angle: v }, s), { step: 0.5 })));
     sec.appendChild(html(`<div class="lock">30° is true isometric; 26.57° gives the 2:1 pixel look.</div>`));

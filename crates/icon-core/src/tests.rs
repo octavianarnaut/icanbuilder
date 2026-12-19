@@ -574,3 +574,32 @@ fn symmetry_mirrors_its_input_live() {
     assert_eq!(boxes(&p).len(), 4);
     assert!(boxes(&p).contains(&(14.0, 15.0, 6.0, 5.0)));
 }
+
+#[test]
+fn isometric_faces_from_equal_squares_close_into_a_cube() {
+    let (mut p, c) = one();
+    let corners = |p: &mut Project, face: &str| {
+        let r = p.add_shape(c, rect(6.5, 6.5, 11.0, 11.0)).unwrap();
+        let iso = p.add_op(c, NodeKind::Isometric { face: face.into(), angle: 30.0 }, 300.0, 0.0).unwrap();
+        p.connect(r, iso, 0).unwrap();
+        let pieces = p.resolve(&p.eval(iso, 0).unwrap(), false);
+        pieces[0].corners.clone().unwrap()
+    };
+    let top = corners(&mut p, "top");
+    let left = corners(&mut p, "left");
+    let right = corners(&mut p, "right");
+    let len = |a: Pt, b: Pt| (a.dist(b) * 1000.0).round() / 1000.0;
+    // Every edge of every face has the same length.
+    let e = len(top[0], top[1]);
+    for f in [&top, &left, &right] {
+        for i in 0..4 {
+            assert_eq!(len(f[i], f[(i + 1) % 4]), e, "{f:?}");
+        }
+    }
+    // Shared corners: the faces meet edge to edge.
+    let has = |f: &Vec<Pt>, q: Pt| f.iter().any(|x| x.dist(q) < 1e-6);
+    let shared = |a: &Vec<Pt>, b: &Vec<Pt>| a.iter().filter(|q| has(b, **q)).count();
+    assert_eq!(shared(&top, &left), 2);
+    assert_eq!(shared(&top, &right), 2);
+    assert_eq!(shared(&left, &right), 2);
+}
