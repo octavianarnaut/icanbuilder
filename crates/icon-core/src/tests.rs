@@ -603,3 +603,12 @@ fn isometric_faces_from_equal_squares_close_into_a_cube() {
     assert_eq!(shared(&top, &right), 2);
     assert_eq!(shared(&left, &right), 2);
 }
+
+#[test]
+fn tiny_end_handles_are_written_as_none() {
+    let p = Path {
+        segs: vec![Seg::Cubic(pt(11.0, 9.4), pt(11.001, 9.39), pt(6.0, 16.0), pt(11.0, 21.1)), Seg::Cubic(pt(11.0, 21.1), pt(12.0, 22.0), pt(15.05, 20.0), pt(15.0, 20.0))],
+        closed: false,
+    };
+    assert_eq!(p.to_d(), "M11 9.4C11 9.4 6 16 11 21.1C12 22 15 20 15 20");
+}

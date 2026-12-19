@@ -422,7 +422,11 @@ impl Path {
                         d += &format!("A{} {} 0 0 {} {} {}", fmt(r), fmt(r), flag, fmt(e.x), fmt(e.y));
                     }
                 }
-                Seg::Cubic(_, b, c, e) => {
+                Seg::Cubic(a, b, c, e) => {
+                    // WebKit draws broken round caps when an end handle is tiny
+                    // but not zero, so near-zero handles are written as zero.
+                    let b = if a.dist(b) < TINY_HANDLE { a } else { b };
+                    let c = if e.dist(c) < TINY_HANDLE { e } else { c };
                     d += &format!("C{} {} {} {} {} {}", fmt(b.x), fmt(b.y), fmt(c.x), fmt(c.y), fmt(e.x), fmt(e.y))
                 }
             }
@@ -834,6 +838,9 @@ fn arc_from_endpoints(p1: Pt, p2: Pt, r: f64, large: bool, sweep: bool) -> Optio
     if sweep && d < 0.0 { d += TAU; }
     Some(Seg::Arc { c, r, a0: a1, sweep: d })
 }
+
+/// Handles shorter than this (canvas px) are drawn as no handle at all.
+const TINY_HANDLE: f64 = 0.2;
 
 pub fn fmt(v: f64) -> String {
     let s = format!("{:.3}", v);
