@@ -398,9 +398,22 @@ pub enum NodeKind {
     Boolean { op: String, gap: f64 },
     /// Repeats its input: "linear" (count copies, each moved by dx, dy),
     /// "grid" (cols × rows, dx and dy apart) or "radial" (count copies turned
-    /// around cx, cy). With `occlude`, copies in front hide the ones behind,
+    /// around cx, cy, the first turned by `start` degrees). With `occlude`, copies in front hide the ones behind,
     /// leaving `gap` of space.
-    Cloner { mode: String, count: u32, cols: u32, rows: u32, dx: f64, dy: f64, cx: f64, cy: f64, occlude: bool, gap: f64 },
+    Cloner {
+        mode: String,
+        count: u32,
+        cols: u32,
+        rows: u32,
+        dx: f64,
+        dy: f64,
+        cx: f64,
+        cy: f64,
+        #[serde(default)]
+        start: f64,
+        occlude: bool,
+        gap: f64,
+    },
     /// Projects its input onto an isometric face ("top", "left", "right"),
     /// about the input's center. `angle` is the slope of the receding axes.
     Isometric { face: String, angle: f64 },
@@ -446,6 +459,7 @@ impl NodeKind {
             dy: if mode == "grid" { size * 0.4 } else { size / 6.0 },
             cx: size / 2.0,
             cy: size / 2.0,
+            start: 0.0,
             occlude: false,
             gap: 1.0,
         }
@@ -454,7 +468,8 @@ impl NodeKind {
 
     fn clamped(self) -> NodeKind {
         match self {
-            NodeKind::Cloner { mode, count, cols, rows, dx, dy, cx, cy, occlude, gap } => NodeKind::Cloner {
+            NodeKind::Cloner { mode, count, cols, rows, dx, dy, cx, cy, start, occlude, gap } => NodeKind::Cloner {
+                start: (start * 2.0).round() / 2.0 % 360.0,
                 mode: if ["linear", "grid", "radial"].contains(&mode.as_str()) { mode } else { "linear".into() },
                 count: count.clamp(1, 64),
                 cols: cols.clamp(1, 16),
@@ -480,11 +495,11 @@ impl NodeKind {
 
     /// The copies a Cloner makes, first (back) to last (front).
     fn clone_maps(&self) -> Vec<Affine> {
-        let NodeKind::Cloner { mode, count, cols, rows, dx, dy, cx, cy, .. } = self else { return vec![] };
+        let NodeKind::Cloner { mode, count, cols, rows, dx, dy, cx, cy, start, .. } = self else { return vec![] };
         match mode.as_str() {
             "grid" => (0..*rows).flat_map(|r| (0..*cols).map(move |c| Affine::translate(c as f64 * dx, r as f64 * dy))).collect(),
             "radial" => (0..*count)
-                .map(|i| Affine::rotate_about(pt(*cx, *cy), std::f64::consts::TAU * i as f64 / *count as f64))
+                .map(|i| Affine::rotate_about(pt(*cx, *cy), start.to_radians() + std::f64::consts::TAU * i as f64 / *count as f64))
                 .collect(),
             _ => (0..*count).map(|i| Affine::translate(i as f64 * dx, i as f64 * dy)).collect(),
         }

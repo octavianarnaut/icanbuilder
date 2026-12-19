@@ -1227,6 +1227,19 @@ function nodeMeta(n) {
   return "";
 }
 
+// The settings each operation shows for its mode: [key, label, step].
+function opParams(n) {
+  if (n.type === "boolean") return n.op === "subtract" ? [["gap", "Gap", 0.25]] : [];
+  if (n.type === "isometric") return [["angle", "Angle °", 0.5]];
+  if (n.type !== "cloner") return [];
+  const p = n.mode === "grid" ? [["cols", "Columns", 1], ["rows", "Rows", 1], ["dx", "X spacing", 0.25], ["dy", "Y spacing", 0.25]]
+    : n.mode === "radial" ? [["count", "Copies", 1], ["start", "Start °", 1], ["cx", "Center X", 0.25], ["cy", "Center Y", 0.25]]
+    : [["count", "Copies", 1], ["dx", "X offset", 0.25], ["dy", "Y offset", 0.25]];
+  p.push(["occlude", "Hide behind", 0]);
+  if (n.occlude) p.push(["gap", "Gap", 0.25]);
+  return p;
+}
+
 function renderGraph() {
   const host = $("gnodes");
   host.replaceChildren();
@@ -1254,7 +1267,11 @@ function renderGraph() {
         const on = P.edges.some((e) => e.to === n.id && e.port === i);
         return `<div class="prow"><span class="port in ${on ? "on" : ""}" data-node="${n.id}" data-port="${i}"></span><span class="lbl">${nm}</span></div>`;
       }).join("");
-      if (n.type === "boolean" && n.op === "subtract") body += `<div class="field"><span>Gap</span><input data-act="gap" type="number" step="0.25" min="0" max="8" value="${n.gap}" /></div>`;
+      for (const [key, label, step] of opParams(n)) {
+        body += typeof n[key] === "boolean"
+          ? `<div class="field"><span>${label}</span><input data-param="${key}" type="checkbox" ${n[key] ? "checked" : ""} /></div>`
+          : `<div class="field"><span>${label}</span><input data-param="${key}" type="number" step="${step}" value="${fmt(n[key])}" /></div>`;
+      }
     }
     const div = html(`<div class="gn ${sel.includes(n.id) ? "sel" : ""}" data-id="${n.id}" style="left:${n.x}px;top:${n.y}px">
       <div class="hd"><span class="chip" style="background:${color}"></span><span>${esc(n.name)}</span><span class="k">${kindName}</span></div>
@@ -1271,11 +1288,14 @@ function renderGraph() {
       tog.addEventListener("pointerdown", (e) => e.stopPropagation());
       tog.addEventListener("click", () => run("set_params", { id: n.id, params: { open: !n.open }, merge: true }));
     }
-    const gap = div.querySelector('[data-act="gap"]');
-    if (gap) {
-      gap.addEventListener("pointerdown", (e) => e.stopPropagation());
-      gap.addEventListener("change", () => run("set_gap", { id: n.id, gap: +gap.value }));
-      gap.addEventListener("keydown", (e) => e.stopPropagation());
+    for (const inp of div.querySelectorAll("[data-param]")) {
+      inp.addEventListener("pointerdown", (e) => e.stopPropagation());
+      inp.addEventListener("keydown", (e) => { e.stopPropagation(); if (e.key === "Enter") inp.blur(); });
+      inp.addEventListener("change", () => {
+        const v = inp.type === "checkbox" ? inp.checked : +inp.value;
+        if (inp.type !== "checkbox" && !Number.isFinite(v)) return;
+        run("set_params", { id: n.id, params: { [inp.dataset.param]: v } });
+      });
     }
   }
   applyGraphView();
@@ -1629,7 +1649,7 @@ function renderInspector() {
     sec.querySelector("button").onclick = exitPathEdit;
     box.appendChild(sec);
   }
-  if (c && sel.length) box.appendChild(selectionSection(c));
+  if (c && sel.length) { box.appendChild(selectionSection(c)); ancestorSections().forEach((x) => box.appendChild(x)); }
   else if (selEdge) {
     const e = P.edges.find((x) => x.id === selEdge);
     const sec = html(`<div class="sec"><h3>Connection</h3><div class="note">${esc(node(e.from).name)} → ${esc(node(e.to).name)}</div><div class="btns"><button class="btn">Disconnect</button></div></div>`);
@@ -1638,6 +1658,53 @@ function renderInspector() {
   }
   if (c && !sel.length) box.appendChild(canvasSection(c));
   box.appendChild(familySection());
+}
+
+// The settings of an operation node, for the inspector.
+function opSettings(n, sec) {
+  if (n.type === "boolean") {
+    sec.appendChild(field("Mode", seg([["subtract", "Subtract"], ["union", "Union"]], n.op, (v) => run("set_params", { id: n.id, params: { op: v } }))));
+    if (n.op === "subtract") {
+      sec.appendChild(html(`<div class="note" style="margin-top:10px">The cutter (second input) leaves a gap in the base (first input).</div>`));
+      sec.appendChild(field("Gap", numField("px", n.gap, (v, s) => scrubbed("set_gap", { id: n.id, gap: v }, s), { step: 0.25 })));
+    } else sec.appendChild(html(`<div class="note" style="margin-top:10px">Draws both inputs together. Feed it into a Subtract to cut with both.</div>`));
+  } else if (n.type === "cloner") {
+    const set = (patch, s) => scrubbed("set_params", { id: n.id, params: patch }, s);
+    sec.appendChild(html(`<div class="note" style="margin-top:10px">Repeats its input. The last copy is in front.</div>`));
+    sec.appendChild(field("Mode", seg([["linear", "Row"], ["grid", "Grid"], ["radial", "Radial"]], n.mode, (v) => set({ mode: v }))));
+    if (n.mode === "grid") {
+      sec.appendChild(pair(numField("Col", n.cols, (v, s) => set({ cols: Math.round(v) }, s)), numField("Row", n.rows, (v, s) => set({ rows: Math.round(v) }, s))));
+      sec.appendChild(pair(numField("↔", n.dx, (v, s) => set({ dx: v }, s), { step: 0.25 }), numField("↕", n.dy, (v, s) => set({ dy: v }, s), { step: 0.25 })));
+    } else if (n.mode === "radial") {
+      sec.appendChild(pair(numField("#", n.count, (v, s) => set({ count: Math.round(v) }, s)), numField("°", n.start ?? 0, (v, s) => set({ start: v }, s))));
+      sec.appendChild(pair(numField("CX", n.cx, (v, s) => set({ cx: v }, s), { step: 0.25 }), numField("CY", n.cy, (v, s) => set({ cy: v }, s), { step: 0.25 })));
+    } else {
+      sec.appendChild(field("Copies", numField("#", n.count, (v, s) => set({ count: Math.round(v) }, s))));
+      sec.appendChild(pair(numField("DX", n.dx, (v, s) => set({ dx: v }, s), { step: 0.25 }), numField("DY", n.dy, (v, s) => set({ dy: v }, s), { step: 0.25 })));
+    }
+    sec.appendChild(field("Overlap", seg([[false, "Show all"], [true, "Hide behind"]], n.occlude, (v) => set({ occlude: v }))));
+    if (n.occlude) sec.appendChild(field("Gap", numField("px", n.gap, (v, s) => set({ gap: v }, s), { step: 0.25 })));
+  } else if (n.type === "group") {
+    sec.appendChild(html(`<div class="note" style="margin-top:10px">${esc(nodeMeta(n))}, kept as they are. Nodes it feeds treat them as one shape. Double-click on the canvas to edit inside; Esc steps back out.</div>`));
+  } else if (n.type === "isometric") {
+    const set = (patch, s) => scrubbed("set_params", { id: n.id, params: patch }, s);
+    sec.appendChild(html(`<div class="note" style="margin-top:10px">Lays its input onto a face of an isometric cube, about its center. The shapes underneath stay editable.</div>`));
+    sec.appendChild(field("Face", seg([["top", "Top"], ["left", "Left"], ["right", "Right"]], n.face, (v) => set({ face: v }))));
+    sec.appendChild(field("Angle", numField("°", n.angle, (v, s) => set({ angle: v }, s), { step: 0.5 })));
+    sec.appendChild(html(`<div class="lock">30° is true isometric; 26.57° gives the 2:1 pixel look.</div>`));
+  }
+}
+
+// Operations above a selected shape (a Cloner around it, say), so their
+// settings are at hand without finding the node.
+function ancestorSections() {
+  if (sel.length !== 1) return [];
+  return chainOf(sel[0]).slice(1).map(node).filter((a) => a && ["boolean", "cloner", "isometric"].includes(a.type)).map((a) => {
+    const sec = html(`<div class="sec"><h3><span class="ico" style="width:14px;height:14px;display:inline-grid">${KIND_ICON[a.type === "boolean" ? a.op : a.type] ?? ""}</span>${esc(a.name)}<span class="k">applied to this</span></h3></div>`);
+    sec.querySelectorAll(".ico svg").forEach((s) => { s.style.width = "14px"; s.style.height = "14px"; s.style.fill = "none"; s.style.stroke = "currentColor"; s.style.strokeWidth = 2; });
+    opSettings(a, sec);
+    return sec;
+  });
 }
 
 function selectionSection(c) {
@@ -1672,37 +1739,7 @@ function selectionSection(c) {
     const move = (dx, dy) => run("move_shapes", { ids: sel, dx, dy });
     sec.appendChild(pair(numField("X", b.x, (v) => move(v - b.x, 0)), numField("Y", b.y, (v) => move(0, v - b.y))));
   }
-  if (n?.type === "boolean") {
-    sec.appendChild(field("Mode", seg([["subtract", "Subtract"], ["union", "Union"]], n.op, (v) => run("set_params", { id: n.id, params: { op: v } }))));
-    if (n.op === "subtract") {
-      sec.appendChild(html(`<div class="note" style="margin-top:10px">The cutter (second input) leaves a gap in the base (first input).</div>`));
-      sec.appendChild(field("Gap", numField("px", n.gap, (v, s) => scrubbed("set_gap", { id: n.id, gap: v }, s), { step: 0.25 })));
-    } else sec.appendChild(html(`<div class="note" style="margin-top:10px">Draws both inputs together. Feed it into a Subtract to cut with both.</div>`));
-  } else if (n?.type === "cloner") {
-    const set = (patch, s) => scrubbed("set_params", { id: n.id, params: patch }, s);
-    sec.appendChild(html(`<div class="note" style="margin-top:10px">Repeats its input. The last copy is in front.</div>`));
-    sec.appendChild(field("Mode", seg([["linear", "Row"], ["grid", "Grid"], ["radial", "Radial"]], n.mode, (v) => set({ mode: v }))));
-    if (n.mode === "grid") {
-      sec.appendChild(pair(numField("Col", n.cols, (v, s) => set({ cols: Math.round(v) }, s)), numField("Row", n.rows, (v, s) => set({ rows: Math.round(v) }, s))));
-      sec.appendChild(pair(numField("↔", n.dx, (v, s) => set({ dx: v }, s), { step: 0.25 }), numField("↕", n.dy, (v, s) => set({ dy: v }, s), { step: 0.25 })));
-    } else if (n.mode === "radial") {
-      sec.appendChild(field("Copies", numField("#", n.count, (v, s) => set({ count: Math.round(v) }, s))));
-      sec.appendChild(pair(numField("CX", n.cx, (v, s) => set({ cx: v }, s), { step: 0.25 }), numField("CY", n.cy, (v, s) => set({ cy: v }, s), { step: 0.25 })));
-    } else {
-      sec.appendChild(field("Copies", numField("#", n.count, (v, s) => set({ count: Math.round(v) }, s))));
-      sec.appendChild(pair(numField("DX", n.dx, (v, s) => set({ dx: v }, s), { step: 0.25 }), numField("DY", n.dy, (v, s) => set({ dy: v }, s), { step: 0.25 })));
-    }
-    sec.appendChild(field("Overlap", seg([[false, "Show all"], [true, "Hide behind"]], n.occlude, (v) => set({ occlude: v }))));
-    if (n.occlude) sec.appendChild(field("Gap", numField("px", n.gap, (v, s) => set({ gap: v }, s), { step: 0.25 })));
-  } else if (n?.type === "group") {
-    sec.appendChild(html(`<div class="note" style="margin-top:10px">${esc(nodeMeta(n))}, kept as they are. Nodes it feeds treat them as one shape. Double-click on the canvas to edit inside; Esc steps back out.</div>`));
-  } else if (n?.type === "isometric") {
-    const set = (patch, s) => scrubbed("set_params", { id: n.id, params: patch }, s);
-    sec.appendChild(html(`<div class="note" style="margin-top:10px">Lays its input onto a face of an isometric cube, about its center. The shapes underneath stay editable.</div>`));
-    sec.appendChild(field("Face", seg([["top", "Top"], ["left", "Left"], ["right", "Right"]], n.face, (v) => set({ face: v }))));
-    sec.appendChild(field("Angle", numField("°", n.angle, (v, s) => set({ angle: v }, s), { step: 0.5 })));
-    sec.appendChild(html(`<div class="lock">30° is true isometric; 26.57° gives the 2:1 pixel look.</div>`));
-  }
+  if (n) opSettings(n, sec);
   const btns = html(`<div class="btns"></div>`);
   const add = (label, fn, cls = "btn") => { const bt = html(`<button class="${cls}">${label}</button>`); bt.onclick = fn; btns.appendChild(bt); };
   if (rootsOf(sel).length >= 2) add("Boolean", () => combine("subtract"));
