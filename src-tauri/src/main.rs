@@ -24,7 +24,7 @@ async fn export_all(app: AppHandle, state: State<'_, AppState>) -> Result<Option
     let Some(dir) = app.dialog().file().blocking_pick_folder() else { return Ok(None) };
     let dir = dir.into_path().map_err(|e| e.to_string())?;
     let ws = state.0.lock().unwrap();
-    let canvases = ws.app.project.view().canvases;
+    let canvases: Vec<_> = ws.app.project.view().canvases.into_iter().filter(|c| !c.asset).collect();
     for c in &canvases {
         std::fs::write(dir.join(format!("{}.svg", safe(&c.name))), &c.svg).map_err(|e| e.to_string())?;
     }

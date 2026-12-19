@@ -46,7 +46,9 @@ impl App {
             "get_project" => {}
             "save" => return Ok(serde_json::to_value(&self.project).unwrap()),
             "load" => {
-                let next: Project = serde_json::from_value(a["project"].clone()).map_err(|e| e.to_string())?;
+                let mut v = a["project"].clone();
+                crate::store::upgrade(&mut v);
+                let next: Project = serde_json::from_value(v).map_err(|e| e.to_string())?;
                 *p = next;
             }
             "undo" => {
@@ -139,6 +141,7 @@ impl App {
             "save_asset" => ret = r(p.save_asset(u("id")?, a["name"].as_str()))?,
             "rename_asset" => e(p.rename_asset(u("asset")?, &s("name")?))?,
             "delete_asset" => e(p.delete_asset(u("asset")?))?,
+            "detach" => ret = r(p.detach(u("id")?))?,
             "place_asset" => ret = r(p.place_asset(u("asset")?, u("canvas")?, f("x")?, f("y")?))?,
             "export_svg" => return p.export_svg(u("canvas")?).map(Value::String).map_err(|e| e.to_string()),
             _ => return Err(format!("unknown command {cmd}")),

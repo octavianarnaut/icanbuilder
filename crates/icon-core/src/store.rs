@@ -46,6 +46,59 @@ fn migrate(v: &mut Value) {
     }
 }
 
+/// Assets used to be frozen drawings (paths in a box from 0, 0) placed by
+/// top-left corner and scale. Each becomes an asset canvas holding one pen
+/// path per stroke, centered, and each placement an instance mapping it.
+fn migrate_assets(v: &mut Value) {
+    let Some(assets) = v.get("assets").and_then(|a| a.as_array()).cloned() else { return };
+    v.as_object_mut().map(|o| o.remove("assets"));
+    let size = v["settings"]["size"].as_f64().unwrap_or(24.0);
+    let mut next = v["next_id"].as_u64().unwrap_or(0) as u32;
+    let mut offsets = std::collections::BTreeMap::new();
+    for a in &assets {
+        let Some(id) = a["id"].as_u64().map(|x| x as u32) else { continue };
+        let (w, h) = (a["w"].as_f64().unwrap_or(0.0), a["h"].as_f64().unwrap_or(0.0));
+        let (ox, oy) = (((size - w) / 2.0).round(), ((size - h) / 2.0).round());
+        offsets.insert(id, (ox, oy));
+        let canvas = crate::Canvas { id, name: a["name"].as_str().unwrap_or("Asset").to_string(), x: 0.0, y: 0.0, asset: true };
+        if let Some(cs) = v["canvases"].as_array_mut() {
+            cs.push(serde_json::to_value(canvas).unwrap());
+        }
+        let paths: Vec<crate::geom::Path> = a["paths"].as_array().into_iter().flatten().filter_map(|d| d.as_str()).flat_map(crate::geom::parse_d).collect();
+        for (i, path) in paths.iter().enumerate() {
+            let mut geom = crate::Geom::from_path(path);
+            geom.translate(ox, oy);
+            next += 1;
+            let name = if i == 0 { "Path".to_string() } else { format!("Path {}", i + 1) };
+            let n = crate::Node { id: next, canvas: id, name, x: 20.0, y: 20.0 + 96.0 * i as f64, kind: crate::NodeKind::Shape { geom } };
+            if let Some(ns) = v["nodes"].as_array_mut() {
+                ns.push(serde_json::to_value(n).unwrap());
+            }
+        }
+    }
+    v["next_id"] = json!(next);
+    if let Some(nodes) = v["nodes"].as_array_mut() {
+        for n in nodes {
+            if n["type"] != "instance" || n.get("m").is_some() {
+                continue;
+            }
+            let (ox, oy) = n["asset"].as_u64().and_then(|a| offsets.get(&(a as u32))).copied().unwrap_or((0.0, 0.0));
+            let k = n["scale"].as_f64().unwrap_or(1.0);
+            let (l, t) = (n["left"].as_f64().unwrap_or(0.0), n["top"].as_f64().unwrap_or(0.0));
+            n["m"] = json!([k, 0.0, 0.0, k, l - ox * k, t - oy * k]);
+            for key in ["left", "top", "scale"] {
+                n.as_object_mut().map(|o| o.remove(key));
+            }
+        }
+    }
+}
+
+/// Brings a saved file of any earlier version up to date.
+pub fn upgrade(v: &mut Value) {
+    migrate(v);
+    migrate_assets(v);
+}
+
 impl Workspace {
     /// Opens the folder and the last file used (or a new one).
     pub fn open(dir: PathBuf) -> Self {
@@ -102,7 +155,7 @@ impl Workspace {
     fn read(&self, name: &str) -> Result<Project, String> {
         let text = std::fs::read_to_string(self.path(name)).map_err(|e| format!("couldn't open {name}: {e}"))?;
         let mut v: Value = serde_json::from_str(&text).map_err(|_| format!("{name} isn't an icon family"))?;
-        migrate(&mut v);
+        upgrade(&mut v);
         serde_json::from_value(v).map_err(|_| format!("{name} was made with an older version and can't be opened"))
     }
 
@@ -137,8 +190,9 @@ impl Workspace {
                 match self.read(&name) {
                     Ok(p) => {
                         let v = p.view();
-                        let previews: Vec<String> = v.canvases.iter().take(6).map(|c| c.svg.clone()).collect();
-                        json!({"name": name, "modified": modified, "canvases": v.canvases.len(), "assets": v.assets.len(), "previews": previews, "ok": true})
+                        let icons: Vec<&crate::CanvasView> = v.canvases.iter().filter(|c| !c.asset).collect();
+                        let previews: Vec<String> = icons.iter().take(6).map(|c| c.svg.clone()).collect();
+                        json!({"name": name, "modified": modified, "canvases": icons.len(), "assets": v.assets.len(), "previews": previews, "ok": true})
                     }
                     Err(e) => json!({"name": name, "modified": modified, "ok": false, "error": e}),
                 }

@@ -84,6 +84,9 @@ let selAnchor = null;
 let clip = null;            // copied node ids
 let graphFor = null;        // canvas the node editor was last fitted to
 let scope = null;           // group entered with a double-click: clicks pick its members
+let trail = [];             // assets entered for editing, outermost first: { asset, back } (back = the view to return to)
+let onion = localStorage.getItem("icon-builder.onion") === "1"; // show an icon that uses the asset, faintly, behind it
+let onionHost = null;       // which icon the onion shows
 
 const S = () => P.settings.size;
 const canvas = (id = active) => P.canvases.find((c) => c.id === id);
@@ -92,10 +95,20 @@ const isLeaf = (n) => n && (n.type === "shape" || n.type === "instance");
 const kindOf = (n) => (n.type === "shape" ? n.geom.shape : n.type);
 const thumb = (id) => P.thumbs[id] || "";
 
+// The board shows the icons, or only the asset being edited.
+const curAsset = () => (trail.length ? trail[trail.length - 1].asset : null);
+function levelCanvases() {
+  while (trail.length && !P.all.some((c) => c.id === curAsset() && c.asset)) trail.pop();
+  const a = curAsset();
+  P.canvases = a == null ? P.all.filter((c) => !c.asset) : P.all.filter((c) => c.id === a);
+}
+const anyCanvas = (id) => P.all.find((c) => c.id === id);
+const assetOf = (id) => P.assets.find((a) => a.id === id);
+
 async function api(cmd, args = {}) {
   try {
     const r = await invoke("call", { cmd, args });
-    if (r && r.view) { P = r.view; return r.ret; }
+    if (r && r.view) { P = r.view; P.all = P.canvases; levelCanvases(); return r.ret; }
     return r;
   } catch (e) {
     toast(String(e.message ?? e));
@@ -212,10 +225,104 @@ function renderAll() {
   const n = P.canvases.length;
   $("doc-title").textContent = `${n} canvas${n === 1 ? "" : "es"} · ${S()}px · stroke ${P.settings.stroke} · radius ${P.settings.radius}`;
   renderBoard();
+  renderCrumbs();
   renderLeft();
   renderGraph();
   renderInspector();
   renderToolbar();
+}
+
+// ---------- editing assets ----------
+
+function enterAsset(id) {
+  if (!assetOf(id)) return;
+  if (pen) finishPen();
+  if (editPath) exitPathEdit();
+  trail.push({ asset: id, back: { view: { ...view }, gview: { ...gview }, active, sel: [...sel], scope, canvasSel, graphFor } });
+  levelCanvases();
+  active = id; sel = []; scope = null; canvasSel = true; selEdge = null; area = "board";
+  const icons = assetOf(id).icons;
+  if (!icons.includes(onionHost)) onionHost = icons[0] ?? null;
+  renderAll();
+  zoomToRect(0, 0, S(), S());
+}
+
+// Back to `depth` levels in (0 = the icons), where you left off.
+function leaveAsset(depth = trail.length - 1) {
+  if (depth < 0 || depth >= trail.length) return;
+  const back = trail[depth].back;
+  trail = trail.slice(0, depth);
+  levelCanvases();
+  ({ active, scope, canvasSel, graphFor } = back);
+  sel = back.sel.filter((id) => node(id));
+  view = { ...back.view }; gview = { ...back.gview };
+  selEdge = null; pen = null; editPath = null;
+  renderAll();
+  applyView(); applyGraphView(); drawWires();
+}
+
+// From inside an asset, straight to one of the icons that use it.
+function goToIcon(cid) {
+  leaveAsset(0);
+  const c = canvas(cid);
+  if (!c) return;
+  active = cid; sel = []; canvasSel = true;
+  renderAll();
+  zoomToRect(c.x, c.y, S(), S());
+}
+
+// The map from the asset's canvas onto an icon that draws it (through
+// other assets too), so the onion lines up.
+function mapInto(host, asset, seen = new Set()) {
+  if (seen.has(host)) return null;
+  seen.add(host);
+  for (const n of P.nodes) {
+    if (n.canvas !== host || n.type !== "instance") continue;
+    const m = { a: n.m[0], b: n.m[1], c: n.m[2], d: n.m[3], e: n.m[4], f: n.m[5] };
+    if (n.asset === asset) return m;
+    const inner = mapInto(n.asset, asset, seen);
+    if (inner) return mul(m, inner);
+  }
+  return null;
+}
+
+function renderCrumbs() {
+  const bar = $("crumbs"), strip = $("usedin");
+  bar.replaceChildren(); strip.replaceChildren();
+  bar.hidden = strip.hidden = !trail.length;
+  board.classList.toggle("in-asset", !!trail.length);
+  if (!trail.length) return;
+  const root = html(`<button class="crumb">Icons</button>`);
+  root.onclick = () => leaveAsset(0);
+  bar.appendChild(root);
+  trail.forEach((t, i) => {
+    bar.appendChild(html(`<span class="crumb-sep">›</span>`));
+    const last = i === trail.length - 1;
+    const b = html(`<button class="crumb ${last ? "here" : ""}"><span class="ico">${ICON.instance}</span>${esc(assetOf(t.asset)?.name ?? "?")}</button>`);
+    if (!last) b.onclick = () => leaveAsset(i + 1);
+    bar.appendChild(b);
+  });
+  const done = html(`<button class="crumb-done" title="Back (Esc)">Done</button>`);
+  done.onclick = () => leaveAsset();
+  bar.appendChild(done);
+
+  const a = assetOf(curAsset());
+  if (!a) return;
+  const head = html(`<div class="ui-head"><span>Used in ${a.icons.length} icon${a.icons.length === 1 ? "" : "s"}</span>
+    <label class="onion-t" title="Show an icon that uses this asset, faintly, behind it"><input type="checkbox" ${onion ? "checked" : ""}/> Onion</label></div>`);
+  head.querySelector("input").onchange = (e) => { onion = e.target.checked; localStorage.setItem("icon-builder.onion", onion ? "1" : "0"); renderBoard(); };
+  strip.appendChild(head);
+  const row = html(`<div class="ui-row"></div>`);
+  if (!a.icons.length) row.appendChild(html(`<div class="ui-none">Not placed on any icon yet.</div>`));
+  for (const cid of a.icons) {
+    const c = anyCanvas(cid);
+    if (!c) continue;
+    const t = html(`<div class="ui-tile ${onion && cid === onionHost ? "on" : ""}" title="${esc(c.name)} · click to use as onion · double-click to go there"><div class="th">${c.svg}</div><div class="nm">${esc(c.name)}</div></div>`);
+    t.onclick = () => { onionHost = cid; onion = true; localStorage.setItem("icon-builder.onion", "1"); renderBoard(); renderCrumbs(); };
+    t.ondblclick = () => goToIcon(cid);
+    row.appendChild(t);
+  }
+  strip.appendChild(row);
 }
 
 // ---------- board ----------
@@ -250,6 +357,14 @@ function renderBoard() {
     const svg = el("svg", { class: "canvas", viewBox: `0 0 ${s} ${s}` }, wrap);
     el("g", { class: "grid" }, svg);
     el("g", { class: "keylines" }, svg);
+    if (c.asset && onion && c.id === curAsset()) {
+      const host = anyCanvas(onionHost), m = host && mapInto(host.id, c.id);
+      const im = m && inv(m);
+      if (im) {
+        const g = el("g", { class: "onion", transform: `matrix(${im.a} ${im.b} ${im.c} ${im.d} ${im.e} ${im.f})`, ...strokeAttrs() }, svg);
+        for (const item of host.render) drawElements(g, item.elements);
+      }
+    }
     const shapes = el("g", { class: "shapes", ...strokeAttrs() }, svg);
     for (const item of c.render) {
       const g = el("g", {}, shapes);
@@ -374,7 +489,7 @@ function drawOverlay() {
   el("rect", { class: "box", x: r.x + 0.5, y: r.y + 0.5, width: r.w, height: r.h }, ov);
   const hs = 7;
   const pts = { nw: [0, 0], n: [0.5, 0], ne: [1, 0], e: [1, 0.5], se: [1, 1], s: [0.5, 1], sw: [0, 1], w: [0, 0.5] };
-  const lock = [...leavesUnder(sel)].some((id) => node(id)?.type === "instance");
+  const lock = false;
   // Just outside each corner the pointer turns: drag there to rotate.
   if (!lock) {
     for (const [k, [fx, fy]] of Object.entries(pts)) {
@@ -619,6 +734,7 @@ board.addEventListener("pointerdown", async (e) => {
   const w = toWorld(e.clientX, e.clientY);
   const cv = canvasAt(w);
 
+  if (tool === "frame" && trail.length) { toast("You're editing an asset. Press Esc to go back to the icons first."); setTool("move"); return; }
   if (tool === "frame") {
     const s = S();
     const id = await api("add_canvas", { x: snap(w.x - s / 2), y: snap(w.y - s / 2) });
@@ -843,7 +959,7 @@ async function pushXf(d) {
 function startResize(e, handle, n, lb) {
   e.stopPropagation(); e.preventDefault();
   area = "board";
-  drag = { kind: "resize", handle, node: n.id, b0: { ...lb.bbox }, lock: n.type === "instance", sx: e.clientX, sy: e.clientY, first: true };
+  drag = { kind: "resize", handle, node: n.id, b0: { ...lb.bbox }, lock: false, sx: e.clientX, sy: e.clientY, first: true };
   board.setPointerCapture(e.pointerId);
 }
 
@@ -944,6 +1060,7 @@ function boardDoubleClick(g) {
   }
   const n = node(leaf);
   if (n && kindOf(n) === "path") enterPathEdit(n.id);
+  else if (n && n.type === "instance") enterAsset(n.asset);
 }
 
 board.addEventListener("contextmenu", (e) => {
@@ -963,7 +1080,7 @@ board.addEventListener("contextmenu", (e) => {
   }
   if (cv) { selectCanvas(cv.id, true); return canvasMenu(e, cv); }
   showMenu(e.clientX, e.clientY, [
-    { label: "New canvas here", action: async () => { const id = await api("add_canvas", { x: snap(w.x), y: snap(w.y) }); active = id; canvasSel = true; renderAll(); } },
+    { label: "New canvas here", disabled: !!trail.length, action: async () => { const id = await api("add_canvas", { x: snap(w.x), y: snap(w.y) }); active = id; canvasSel = true; renderAll(); } },
     { label: "Paste", kb: "⌘V", disabled: !clip || !active, action: paste },
   ]);
 });
@@ -1002,7 +1119,7 @@ function swapMenu(n) {
   const items = [{ head: `Swap “${esc(n.name)}” for` }, ...prims.map(([k, l]) => ({ label: l, action: () => run("swap_shape", { id: n.id, shape: k }) }))];
   if (P.assets.length) {
     items.push({ sep: true }, { head: "Assets" });
-    for (const a of P.assets) items.push({ label: esc(a.name), action: () => run("swap_shape", { id: n.id, asset: a.id }) });
+    for (const a of P.assets) if (a.id !== curAsset()) items.push({ label: esc(a.name), action: () => run("swap_shape", { id: n.id, asset: a.id }) });
   }
   showMenu(at.x, at.y, items);
 }
@@ -1011,6 +1128,12 @@ function selectionMenu(e, leaf) {
   const roots = rootsOf(sel);
   const one = sel.length === 1 ? node(sel[0]) : null;
   const items = [];
+  const inst = leaf != null && node(leaf)?.type === "instance" ? node(leaf) : one?.type === "instance" ? one : null;
+  if (inst) {
+    items.push({ label: `Edit asset “${esc(assetOf(inst.asset)?.name ?? "?")}”`, kb: "dbl-click", action: () => enterAsset(inst.asset) });
+    items.push({ label: "Detach instance", action: () => detach(inst.id) });
+    items.push({ sep: true });
+  }
   if (leaf != null) { const sw = swapItems(leaf); if (sw.length) items.push(...sw, { sep: true }); }
   if (roots.length >= 2) {
     items.push({ label: "Boolean", kb: "⌥⌘B", action: () => combine("subtract") });
@@ -1040,6 +1163,18 @@ function selectionMenu(e, leaf) {
 }
 
 function canvasMenu(e, c) {
+  if (c.asset) {
+    const a = assetOf(c.id);
+    return showMenu(e.clientX, e.clientY, [
+      { label: "Paste", kb: "⌘V", disabled: !clip, action: paste },
+      { sep: true },
+      { label: "Rename asset", action: () => { const nm = $("world").querySelector(`.cv[data-id="${c.id}"] .nm`); renameInline(nm, c.name, (v) => run("rename_asset", { asset: c.id, name: v })); } },
+      { label: native ? "Export SVG…" : "Download SVG", action: () => exportCanvas(c) },
+      { label: "Back", kb: "Esc", action: () => leaveAsset() },
+      { sep: true },
+      { label: a?.uses ? `Delete asset (and its ${a.uses} use${a.uses === 1 ? "" : "s"})` : "Delete asset", action: () => deleteAsset(a) },
+    ]);
+  }
   showMenu(e.clientX, e.clientY, [
     { label: "Paste", kb: "⌘V", disabled: !clip, action: paste },
     { sep: true },
@@ -1066,11 +1201,27 @@ async function combine(kind) {
 }
 
 async function saveAsset(id) {
+  const c = node(id)?.canvas;
   const a = await api("save_asset", { id });
+  const inst = P.nodes.find((n) => n.type === "instance" && n.asset === a && n.canvas === c);
+  sel = inst ? [inst.id] : []; scope = null;
   setLeftTab("assets");
   renderAll();
-  const asset = P.assets.find((x) => x.id === a);
-  toast(`Saved “${asset?.name}” to assets`);
+  toast(`Saved “${assetOf(a)?.name}” as an asset. Double-click it to edit.`);
+}
+
+async function detach(id) {
+  const out = await api("detach", { id });
+  sel = [out]; scope = null;
+  renderAll();
+  toast("Detached: plain shapes now, no longer linked", "Undo", undo);
+}
+
+async function deleteAsset(a) {
+  if (!a) return;
+  if (curAsset() === a.id || trail.some((t) => t.asset === a.id)) leaveAsset(Math.max(0, trail.findIndex((t) => t.asset === a.id)));
+  await run("delete_asset", { asset: a.id });
+  toast(`Deleted “${a.name}”`, "Undo", undo);
 }
 
 async function deleteSel() {
@@ -1311,6 +1462,7 @@ function setLeftTab(t) {
 }
 for (const b of $("left-tabs").children) b.onclick = () => setLeftTab(b.dataset.tab);
 $("add-canvas").onclick = async () => {
+  if (trail.length) { toast("You're editing an asset. Press Esc to go back to the icons first."); return; }
   const id = await api("add_canvas", {});
   active = id; sel = []; canvasSel = true;
   renderAll();
@@ -1371,20 +1523,21 @@ function renderAssets() {
   grid.replaceChildren();
   $("asset-count").textContent = P.assets.length || "";
   if (!P.assets.length) {
-    grid.appendChild(html(`<div class="empty" style="grid-column:1/-1;padding:4px 2px">No assets yet. Right-click a shape (or a whole boolean) and choose “Save as asset”.</div>`));
+    grid.appendChild(html(`<div class="empty" style="grid-column:1/-1;padding:4px 2px">No assets yet. Right-click a shape (or a whole boolean) and choose “Save as asset”. Every placement stays linked: edit the asset once and they all update.</div>`));
     return;
   }
   for (const a of P.assets) {
-    const tile = html(`<div class="asset" title="${esc(a.name)} · ${fmt(a.w)} × ${fmt(a.h)} · used ${a.uses}× · drag onto a canvas"><div class="thumb">${a.svg}</div><div class="nm">${esc(a.name)}</div></div>`);
+    const tile = html(`<div class="asset ${a.id === curAsset() ? "here" : ""}" title="${esc(a.name)} · ${fmt(a.w)} × ${fmt(a.h)} · used ${a.uses}× · drag onto a canvas · double-click to edit"><div class="thumb">${a.svg}</div><div class="nm">${esc(a.name)}</div></div>`);
     tile.addEventListener("pointerdown", (e) => { if (e.button === 0) startAssetDrag(e, a); });
-    tile.ondblclick = () => renameInline(tile.querySelector(".nm"), a.name, (v) => run("rename_asset", { asset: a.id, name: v }));
+    tile.ondblclick = () => { if (a.id !== curAsset()) enterAsset(a.id); };
     tile.oncontextmenu = (e) => {
       e.preventDefault();
       showMenu(e.clientX, e.clientY, [
+        { label: "Edit asset", disabled: a.id === curAsset(), action: () => enterAsset(a.id) },
         { label: "Place on canvas", disabled: !active, action: () => placeAsset(a, null) },
         { label: "Rename", action: () => renameInline(tile.querySelector(".nm"), a.name, (v) => run("rename_asset", { asset: a.id, name: v })) },
         { sep: true },
-        { label: a.uses ? `Delete (and its ${a.uses} cop${a.uses === 1 ? "y" : "ies"})` : "Delete", action: async () => { await run("delete_asset", { asset: a.id }); toast(`Deleted “${a.name}”`, "Undo", undo); } },
+        { label: a.uses ? `Delete (and its ${a.uses} use${a.uses === 1 ? "" : "s"})` : "Delete", action: () => deleteAsset(a) },
       ]);
     };
     grid.appendChild(tile);
@@ -1445,7 +1598,7 @@ function nodeMeta(n) {
     if (g.shape === "path") return `${g.points.length} points${g.closed ? ", closed" : ""}`;
     return `${fmt(g.w)} × ${fmt(g.h)}${g.shape === "polygon" ? ` · ${g.sides} sides` : ""}`;
   }
-  if (n.type === "instance") return `Asset · ${P.assets.find((a) => a.id === n.asset)?.name ?? "missing"}`;
+  if (n.type === "instance") return `Asset · ${assetOf(n.asset)?.name ?? "missing"}`;
   if (n.type === "cloner") {
     const what = n.mode === "grid" ? `${n.cols} × ${n.rows} grid` : n.mode === "radial" ? `${n.count} around a point` : `${n.count} in a row`;
     return what + (n.occlude ? " · front hides back" : "");
@@ -2023,10 +2176,6 @@ function selectionSection(c) {
   } else if (n && isLeaf(n) && b) {
     const setBox = (patch, s) => {
       const nb = { x: b.x, y: b.y, w: b.w, h: b.h, ...patch };
-      if (n.type === "instance") {
-        if (patch.w !== undefined) nb.h = nb.w * (b.h / b.w || 1);
-        if (patch.h !== undefined) nb.w = nb.h * (b.w / b.h || 1);
-      }
       return scrubbed("set_box", { id: n.id, ...nb }, s);
     };
     sec.appendChild(pair(numField("X", b.x, (v, s) => setBox({ x: v }, s)), numField("Y", b.y, (v, s) => setBox({ y: v }, s))));
@@ -2035,7 +2184,7 @@ function selectionSection(c) {
     if (n.type === "shape" && n.geom.shape === "path") {
       sec.appendChild(field("Path", seg([[false, "Open"], [true, "Closed"]], n.geom.closed, (v) => setGeom({ closed: v }))));
     }
-    if (n.type === "instance") sec.appendChild(html(`<div class="lock">Copy of the asset “${esc(P.assets.find((a) => a.id === n.asset)?.name ?? "?")}”. Keeps its proportions.</div>`));
+    if (n.type === "instance") sec.appendChild(html(`<div class="lock">Instance of “${esc(assetOf(n.asset)?.name ?? "?")}”. Edits to the asset show in every placement. Stretched, its shapes re-fit; pen paths just scale.</div>`));
   } else if (b) {
     const move = (dx, dy) => run("move_shapes", { ids: sel, dx, dy });
     sec.appendChild(pair(numField("X", b.x, (v) => move(v - b.x, 0)), numField("Y", b.y, (v) => move(0, v - b.y))));
@@ -2047,14 +2196,35 @@ function selectionSection(c) {
   if (rootsOf(sel).length === 1) { add("Cloner", () => wrap("cloner", { mode: "linear" })); add("Isometric", () => wrap("isometric", { face: "top" })); add("Symmetry", () => wrap("symmetry", { mode: "left-right" })); }
   add("Group", groupSel);
   if (n?.type === "group") add("Ungroup", ungroupSel);
-  if (n) add("Save as asset", () => saveAsset(n.id));
+  if (n?.type === "instance") { add("Edit asset", () => enterAsset(n.asset), "btn primary"); add("Detach", () => detach(n.id)); }
+  else if (n) add("Save as asset", () => saveAsset(n.id));
   if (n?.type === "shape" && n.geom.shape === "path" && !editPath) add("Edit points", () => enterPathEdit(n.id));
   add("Delete", deleteSel);
   sec.appendChild(btns);
   return sec;
 }
 
+function assetSection(c) {
+  const a = assetOf(c.id);
+  const sec = html(`<div class="sec"><h3>Asset<span class="k">${fmt(a?.w ?? 0)} × ${fmt(a?.h ?? 0)}</span></h3></div>`);
+  const name = html(`<input class="txt" />`);
+  name.value = c.name;
+  name.addEventListener("keydown", (e) => { e.stopPropagation(); if (e.key === "Enter") name.blur(); });
+  name.addEventListener("change", () => run("rename_asset", { asset: c.id, name: name.value }));
+  sec.appendChild(field("Name", name));
+  const n = a?.uses ?? 0;
+  sec.appendChild(html(`<div class="lock">Placed ${n} time${n === 1 ? "" : "s"}. Every change here shows in all of them right away; there's nothing to save.</div>`));
+  const btns = html(`<div class="btns"><button class="btn primary" data-a="done">Done</button><button class="btn" data-a="dl">${native ? "Export SVG…" : "Download SVG"}</button><button class="btn" data-a="dup">Duplicate asset</button><button class="btn" data-a="del">Delete asset</button></div>`);
+  btns.querySelector('[data-a="done"]').onclick = () => leaveAsset();
+  btns.querySelector('[data-a="dl"]').onclick = () => exportCanvas(c);
+  btns.querySelector('[data-a="dup"]').onclick = async () => { const id = await api("duplicate_canvas", { canvas: c.id }); renderAll(); toast(`Made “${assetOf(id)?.name}”. Find it in the Assets panel.`); };
+  btns.querySelector('[data-a="del"]').onclick = () => deleteAsset(a);
+  sec.appendChild(btns);
+  return sec;
+}
+
 function canvasSection(c) {
+  if (c.asset) return assetSection(c);
   const sec = html(`<div class="sec"><h3>Canvas<span class="k">${S()} × ${S()}</span></h3></div>`);
   const name = html(`<input class="txt" />`);
   name.value = c.name;
@@ -2155,6 +2325,7 @@ function toast(msg, actionLabel, action) {
 // ---------- files ----------
 
 async function afterFileSwitch() {
+  trail = []; levelCanvases();
   active = null; sel = []; selEdge = null; canvasSel = false; pen = null; editPath = null; graphFor = undefined;
   renderAll();
   zoomFit();
@@ -2307,7 +2478,9 @@ window.addEventListener("keydown", async (e) => {
   }
   if (e.key === "Escape") {
     closeMenu();
-    if (scope != null) { sel = [scope]; scope = chainOf(scope)[1] ?? null; } else { sel = []; selEdge = null; canvasSel = false; }
+    if (scope != null) { sel = [scope]; scope = chainOf(scope)[1] ?? null; }
+    else if (trail.length && !sel.length && !selEdge && tool === "move") { leaveAsset(); return; }
+    else { sel = []; selEdge = null; canvasSel = trail.length > 0; }
     setTool("move"); renderAll(); return;
   }
   if (!mod && !e.altKey) {
@@ -2334,6 +2507,7 @@ window.addEventListener("keydown", async (e) => {
   if ((e.key === "Backspace" || e.key === "Delete")) {
     e.preventDefault();
     if (sel.length) deleteSel();
+    else if (canvasSel && c.asset) toast("To delete this asset, use the menu on its name or in the Assets panel.");
     else if (canvasSel) deleteCanvas(c);
     return;
   }

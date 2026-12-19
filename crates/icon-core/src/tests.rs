@@ -197,21 +197,141 @@ fn assets_save_a_whole_boolean_and_place_anywhere() {
     let dot = p.add_shape(a, Geom::Ellipse { x: 10.0, y: 10.0, w: 4.0, h: 4.0 }).unwrap();
     let s = p.combine(&[line, dot], true).unwrap();
     p.rename_node(s, "Slider").unwrap();
+    let before = p.export_svg(a).unwrap();
     let asset = p.save_asset(s, None).unwrap();
+    // The drawing moved into the asset; an instance draws it in the same place.
+    assert_eq!(p.export_svg(a).unwrap(), before);
+    assert_eq!(p.node(s).unwrap().canvas, asset);
     let v = p.view();
     assert_eq!(v.assets[0].name, "Slider");
     assert!((v.assets[0].w - 18.0).abs() < 1e-6 && (v.assets[0].h - 4.0).abs() < 1e-6, "{:?}", v.assets[0]);
+    assert!(!v.canvases.iter().find(|c| c.id == a).unwrap().asset && v.canvases.iter().find(|c| c.id == asset).unwrap().asset);
     let inst = p.place_asset(asset, b, 12.0, 12.0).unwrap();
     let svg = p.export_svg(b).unwrap();
     assert!(svg.contains("M3 12L6 12"), "{svg}");
-    assert_eq!(p.view().assets[0].uses, 1);
-    // Scaling keeps the aspect.
-    p.set_box(inst, 3.0, 11.0, 9.0, 9.0).unwrap();
-    let NodeKind::Instance { scale, .. } = p.node(inst).unwrap().kind else { panic!() };
-    assert!((scale - 0.5).abs() < 1e-9);
-    // Deleting the asset removes its copies.
+    assert_eq!(p.view().assets[0].uses, 2);
+    assert_eq!(p.view().assets[0].used_in, vec![a, b]);
+    // Deleting the asset removes its placements.
     p.delete_asset(asset).unwrap();
     assert!(p.node(inst).is_err());
+    assert!(p.roots_on(a).is_empty());
+}
+
+#[test]
+fn editing_an_asset_updates_every_placement() {
+    let mut p = Project::empty();
+    let a = p.add_canvas(None, None);
+    let b = p.add_canvas(None, None);
+    let r = p.add_shape(a, rect(4.0, 6.0, 16.0, 12.0)).unwrap();
+    let cut = p.add_shape(a, Geom::Line { x1: 4.0, y1: 10.0, x2: 20.0, y2: 10.0 }).unwrap();
+    let s = p.combine(&[r, cut], true).unwrap();
+    let asset = p.save_asset(s, Some("Folder")).unwrap();
+    let i2 = p.place_asset(asset, b, 12.0, 12.0).unwrap();
+    // The instance on b feeds a node, like any shape.
+    let cl = p.add_op(b, NodeKind::cloner("linear", 24.0), 300.0, 0.0).unwrap();
+    p.connect(i2, cl, 0).unwrap();
+    let (sa, sb) = (p.export_svg(a).unwrap(), p.export_svg(b).unwrap());
+    p.set_geom(r, rect(2.0, 5.0, 20.0, 14.0)).unwrap();
+    assert_ne!(p.export_svg(a).unwrap(), sa);
+    assert_ne!(p.export_svg(b).unwrap(), sb);
+    // Family style reaches inside: a new radius rounds the asset's corners.
+    let mut st = p.settings.clone();
+    st.radius = 3.0;
+    p.set_settings(st);
+    assert!(p.export_svg(a).unwrap().contains("A3 3"), "{}", p.export_svg(a).unwrap());
+}
+
+#[test]
+fn stretching_an_instance_refits_shapes_and_scales_paths() {
+    let (mut p, c) = one();
+    let host = p.add_canvas(None, None);
+    let r = p.add_shape(c, rect(6.0, 6.0, 12.0, 12.0)).unwrap();
+    let asset = p.save_asset(r, None).unwrap();
+    let i = p.place_asset(asset, host, 12.0, 12.0).unwrap();
+    p.set_box(i, 2.0, 8.0, 20.0, 8.0).unwrap();
+    // Still a rectangle with the family radius, not a squashed one.
+    let svg = p.export_svg(host).unwrap();
+    assert!(svg.contains(r#"<rect x="2" y="8" width="20" height="8" rx="2"/>"#), "{svg}");
+    // The asset itself keeps its shape.
+    assert!(p.export_svg(c).unwrap().contains(r#"<rect x="6" y="6" width="12" height="12" rx="2"/>"#));
+    // A pen path just scales.
+    let pen = p.add_shape(asset, Geom::Path { points: vec![
+        Anchor { x: 6.0, y: 6.0, ix: 0.0, iy: 0.0, ox: 0.0, oy: 0.0 },
+        Anchor { x: 18.0, y: 18.0, ix: 0.0, iy: 0.0, ox: 0.0, oy: 0.0 },
+    ], closed: false, round: false }).unwrap();
+    let _ = pen;
+    assert!(p.export_svg(host).unwrap().contains("M2 8L22 16"), "{}", p.export_svg(host).unwrap());
+    // Turning works too.
+    p.transform(&[i], Affine::rotate_about(pt(12.0, 12.0), 90f64.to_radians())).unwrap();
+    let svg = p.export_svg(host).unwrap();
+    assert!(svg.contains(r#"width="8" height="20""#), "{svg}");
+}
+
+#[test]
+fn assets_nest_but_never_loop() {
+    let (mut p, c) = one();
+    let tab = p.add_shape(c, rect(4.0, 4.0, 6.0, 3.0)).unwrap();
+    let tab_a = p.save_asset(tab, Some("Tab")).unwrap();
+    let body = p.add_shape(c, rect(3.0, 7.0, 18.0, 12.0)).unwrap();
+    let folder = p.save_asset(body, Some("Folder")).unwrap();
+    // The tab goes inside the folder asset.
+    p.place_asset(tab_a, folder, 7.0, 5.5).unwrap();
+    let host = p.add_canvas(None, None);
+    p.place_asset(folder, host, 12.0, 12.0).unwrap();
+    let svg = p.export_svg(host).unwrap();
+    assert_eq!(svg.matches("<rect").count(), 2, "{svg}");
+    // Editing the tab shows through two levels.
+    p.set_geom(tab, rect(4.0, 4.0, 8.0, 3.0)).unwrap();
+    assert!(p.export_svg(host).unwrap().contains(r#"width="8""#));
+    // The folder can't go inside the tab, nor inside itself.
+    assert_eq!(p.place_asset(folder, tab_a, 12.0, 12.0), Err(Error::AssetLoop));
+    assert_eq!(p.place_asset(folder, folder, 12.0, 12.0), Err(Error::AssetLoop));
+    assert_eq!(p.view().assets.iter().find(|a| a.id == tab_a).unwrap().icons, vec![c, host]);
+}
+
+#[test]
+fn detaching_an_instance_leaves_plain_editable_nodes() {
+    let (mut p, c) = one();
+    let a = p.add_shape(c, rect(3.0, 3.0, 8.0, 8.0)).unwrap();
+    let b = p.add_shape(c, Geom::Ellipse { x: 13.0, y: 13.0, w: 8.0, h: 8.0 }).unwrap();
+    let g = p.group(&[a, b]).unwrap();
+    let asset = p.save_asset(g, Some("Pair")).unwrap();
+    let inst = p.roots_on(c)[0];
+    let cl = p.add_op(c, NodeKind::cloner("linear", 24.0), 300.0, 0.0).unwrap();
+    p.connect(inst, cl, 0).unwrap();
+    p.set_box(inst, 2.0, 2.0, 10.0, 10.0).unwrap();
+    let before = p.export_svg(c).unwrap();
+    let out = p.detach(inst).unwrap();
+    assert_eq!(p.export_svg(c).unwrap(), before);
+    assert!(p.edges.iter().any(|e| e.from == out && e.to == cl));
+    assert!(p.node(inst).is_err());
+    // The asset is untouched and editing it no longer changes this canvas.
+    p.set_geom(a, rect(1.0, 1.0, 4.0, 4.0)).unwrap();
+    assert_eq!(p.export_svg(c).unwrap(), before);
+    assert_eq!(p.view().assets.iter().find(|x| x.id == asset).unwrap().uses, 0);
+}
+
+#[test]
+fn old_frozen_assets_become_asset_canvases() {
+    let old = serde_json::json!({
+        "format": 2,
+        "settings": {"size": 24.0, "stroke": 2.0, "linecap": "round", "linejoin": "round", "radius": 2.0, "color": "currentColor"},
+        "canvases": [{"id": 1, "name": "Icon", "x": 0.0, "y": 0.0}],
+        "nodes": [{"id": 3, "canvas": 1, "name": "Bar", "x": 20.0, "y": 20.0, "type": "instance", "asset": 2, "left": 3.0, "top": 11.0, "scale": 0.5}],
+        "edges": [],
+        "assets": [{"id": 2, "name": "Bar", "w": 18.0, "h": 4.0, "paths": ["M0 2L18 2", "M2 0A2 2 0 0 1 4 2"]}],
+        "next_id": 3
+    });
+    let mut v = old.clone();
+    store::upgrade(&mut v);
+    let p: Project = serde_json::from_value(v).unwrap();
+    let asset = p.canvases.iter().find(|c| c.id == 2).unwrap();
+    assert!(asset.asset && asset.name == "Bar");
+    assert_eq!(p.roots_on(2).len(), 2);
+    // Same place as before: 18 wide at half size, from (3, 11).
+    let svg = p.export_svg(1).unwrap();
+    assert!(svg.contains("M3 12L12 12"), "{svg}");
+    assert!(p.next_id >= 5);
 }
 
 #[test]
@@ -406,7 +526,7 @@ fn group_bundles_shapes_and_ungroups() {
     // Saved as an asset, a group keeps all its members.
     let g2 = p.group(&bars).unwrap();
     let a = p.save_asset(g2, None).unwrap();
-    assert_eq!(p.assets.iter().find(|x| x.id == a).unwrap().paths.len(), 3);
+    assert_eq!(p.subtree(&p.roots_on(a)).len(), 4);
 }
 
 #[test]
@@ -677,4 +797,25 @@ fn swapping_a_shape_keeps_its_wiring() {
     assert!(matches!(n.kind, NodeKind::Shape { geom: Geom::Ellipse { x: 4.0, y: 4.0, w: 8.0, h: 6.0 } }));
     assert_eq!(n.name, "Ellipse");
     assert!(p.edges.iter().any(|e| e.from == r && e.to == cl));
+}
+
+#[test]
+fn many_instances_stay_quick() {
+    let (mut p, c) = one();
+    let tab = p.add_shape(c, rect(4.0, 4.0, 6.0, 3.0)).unwrap();
+    let tab_a = p.save_asset(tab, Some("Tab")).unwrap();
+    let body = p.add_shape(c, rect(3.0, 7.0, 18.0, 12.0)).unwrap();
+    let line = p.add_shape(c, Geom::Line { x1: 3.0, y1: 10.0, x2: 21.0, y2: 10.0 }).unwrap();
+    let s = p.combine(&[body, line], true).unwrap();
+    let folder = p.save_asset(s, Some("Folder")).unwrap();
+    p.place_asset(tab_a, folder, 7.0, 5.5).unwrap();
+    for _ in 0..40 {
+        let h = p.add_canvas(None, None);
+        let i = p.place_asset(folder, h, 12.0, 12.0).unwrap();
+        let x = p.add_shape(h, Geom::Ellipse { x: 14.0, y: 12.0, w: 6.0, h: 6.0 }).unwrap();
+        p.combine(&[i, x], true).unwrap();
+    }
+    let t = std::time::Instant::now();
+    let _ = p.view();
+    eprintln!("view took {:?}", t.elapsed());
 }

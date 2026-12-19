@@ -278,7 +278,7 @@ impl Affine {
 
 impl Seg {
     /// Circular arc as cubics, at most a quarter turn each.
-    fn arc_cubics(c: Pt, r: f64, a0: f64, sweep: f64) -> Vec<Seg> {
+    pub fn arc_cubics(c: Pt, r: f64, a0: f64, sweep: f64) -> Vec<Seg> {
         let n = (sweep.abs() / (PI / 2.0)).ceil().max(1.0) as usize;
         let th = sweep / n as f64;
         let k = 4.0 / 3.0 * (th / 4.0).tan();

@@ -7,14 +7,17 @@
 //! comes from the family settings, never from a shape.
 //!
 //! Assets: any node (a shape or a whole boolean) can be saved as an asset.
-//! An asset is a frozen drawing; placing it on a canvas makes an instance
-//! node that can be moved, scaled and wired like any shape.
+//! An asset is a canvas of its own, kept off the board, with live nodes.
+//! Placing it makes an instance: a node that draws the asset's canvas
+//! through a map, so every edit to the asset shows in every placement.
+//! Instances move, scale (unevenly too: shapes re-fit their new box and
+//! keep the family corners), turn and wire like any shape.
 
 pub mod api;
 pub mod geom;
 pub mod store;
 
-use geom::{fmt, knockout, knockout_with, parse_d, pt, Affine, Bbox, Cut, Path, Pt, Seg};
+use geom::{fmt, knockout, knockout_with, pt, Affine, Bbox, Cut, Path, Pt, Seg};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -113,6 +116,41 @@ pub enum Geom {
 }
 
 impl Geom {
+    /// A pen path with the same centerline as `p` (arcs become curves).
+    pub fn from_path(p: &Path) -> Geom {
+        let anchor = |q: Pt| Anchor { x: q.x, y: q.y, ix: 0.0, iy: 0.0, ox: 0.0, oy: 0.0 };
+        let segs: Vec<Seg> = p.segs.iter().flat_map(|s| match *s {
+            Seg::Arc { c, r, a0, sweep } => Seg::arc_cubics(c, r, a0, sweep),
+            s => vec![s],
+        }).collect();
+        let mut points: Vec<Anchor> = vec![];
+        for s in &segs {
+            let (a, c1, c2, b) = match *s {
+                Seg::Cubic(a, c1, c2, b) => (a, Some(c1), Some(c2), b),
+                Seg::Line(a, b) => (a, None, None, b),
+                Seg::Arc { .. } => continue,
+            };
+            if points.last().map_or(true, |l| l.p().dist(a) > 1e-6) {
+                points.push(anchor(a));
+            }
+            if let Some(c1) = c1 {
+                let l = points.last_mut().unwrap();
+                (l.ox, l.oy) = (c1.x - a.x, c1.y - a.y);
+            }
+            let mut end = anchor(b);
+            if let Some(c2) = c2 {
+                (end.ix, end.iy) = (c2.x - b.x, c2.y - b.y);
+            }
+            points.push(end);
+        }
+        let closed = p.closed || (points.len() > 2 && points[0].p().dist(points.last().unwrap().p()) < 1e-6);
+        if closed && points.len() > 2 && points[0].p().dist(points.last().unwrap().p()) < 1e-6 {
+            let last = points.pop().unwrap();
+            (points[0].ix, points[0].iy) = (last.ix, last.iy);
+        }
+        Geom::Path { points, closed, round: false }.clean()
+    }
+
     pub fn kind_name(&self) -> &'static str {
         match self {
             Geom::Rect { .. } => "Rectangle",
@@ -457,16 +495,9 @@ pub struct Canvas {
     /// Position on the board, in canvas px.
     pub x: f64,
     pub y: f64,
-}
-
-/// A saved drawing: centerline paths with their box's top-left at (0, 0).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Asset {
-    pub id: u32,
-    pub name: String,
-    pub w: f64,
-    pub h: f64,
-    pub paths: Vec<String>,
+    /// An asset's own canvas: off the board, drawn wherever it's placed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub asset: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -474,8 +505,9 @@ pub struct Asset {
 pub enum NodeKind {
     /// A shape drawn on the canvas.
     Shape { geom: Geom },
-    /// A placed asset: top-left corner and uniform scale.
-    Instance { asset: u32, left: f64, top: f64, scale: f64 },
+    /// A placed asset: draws the asset's canvas through `m` (a b c d e f,
+    /// asset canvas px to this canvas's px).
+    Instance { asset: u32, m: [f64; 6] },
     /// Boolean of two inputs. "subtract": input 0 is the base, input 1 the
     /// cutter, which leaves `gap` of space in the base. "union": both drawn as they are.
     /// Subtract options: `linked` uses `gap` on every side, else `sides`
@@ -687,11 +719,24 @@ pub struct Project {
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
     #[serde(default)]
-    pub assets: Vec<Asset>,
-    #[serde(default)]
     pub hidden: BTreeSet<u32>,
-    next_id: u32,
+    pub(crate) next_id: u32,
+    /// How deep inside instances this copy is being drawn (never saved).
+    #[serde(skip)]
+    nest: u32,
 }
+
+/// The map of an instance, as stored and as used.
+pub fn aff(m: &[f64; 6]) -> Affine {
+    Affine { a: m[0], b: m[1], c: m[2], d: m[3], e: m[4], f: m[5] }
+}
+fn arr(m: &Affine) -> [f64; 6] {
+    let r = |v: f64, k: f64| (v * k).round() / k;
+    [r(m.a, 1e6), r(m.b, 1e6), r(m.c, 1e6), r(m.d, 1e6), r(m.e, 1e4), r(m.f, 1e4)]
+}
+const IDENT: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+/// Deepest nesting of assets that still draws.
+const MAX_NEST: u32 = 8;
 
 fn format_version() -> u32 {
     2
@@ -710,6 +755,7 @@ pub enum Error {
     NotAnOperation(u32),
     NotEnough,
     CantUngroup,
+    AssetLoop,
 }
 
 impl std::fmt::Display for Error {
@@ -726,6 +772,7 @@ impl std::fmt::Display for Error {
             Error::NotAnOperation(id) => write!(f, "node {id} is not an operation"),
             Error::NotEnough => write!(f, "select at least two shapes"),
             Error::CantUngroup => write!(f, "this group feeds a node with one input; ungroup it there first"),
+            Error::AssetLoop => write!(f, "an asset can't contain itself, even through another asset"),
         }
     }
 }
@@ -783,6 +830,7 @@ pub struct CanvasView {
     pub name: String,
     pub x: f64,
     pub y: f64,
+    pub asset: bool,
     /// Top-most first, like a layers panel.
     pub layers: Vec<LayerView>,
     pub render: Vec<RenderItem>,
@@ -792,12 +840,18 @@ pub struct CanvasView {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AssetView {
+    /// The asset's canvas.
     pub id: u32,
     pub name: String,
     pub w: f64,
     pub h: f64,
     pub svg: String,
+    /// Instances of it, anywhere.
     pub uses: usize,
+    /// Canvases with an instance of it, board canvases first.
+    pub used_in: Vec<u32>,
+    /// Board canvases that draw it, directly or through other assets.
+    pub icons: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -825,9 +879,9 @@ impl Project {
             canvases: vec![],
             nodes: vec![],
             edges: vec![],
-            assets: vec![],
             hidden: BTreeSet::new(),
             next_id: 0,
+            nest: 0,
         }
     }
 
@@ -848,8 +902,8 @@ impl Project {
         self.canvases.iter().find(|c| c.id == id).ok_or(Error::NoCanvas(id))
     }
 
-    fn asset(&self, id: u32) -> Result<&Asset, Error> {
-        self.assets.iter().find(|a| a.id == id).ok_or(Error::NoAsset(id))
+    fn asset(&self, id: u32) -> Result<&Canvas, Error> {
+        self.canvases.iter().find(|c| c.id == id && c.asset).ok_or(Error::NoAsset(id))
     }
 
     /// "Rectangle", "Rectangle 2"... unique among `taken`.
@@ -873,10 +927,10 @@ impl Project {
                         geom.scale(k);
                         *geom = geom.clone().clean();
                     }
-                    NodeKind::Instance { left, top, scale, .. } => {
-                        *left *= k;
-                        *top *= k;
-                        *scale *= k;
+                    NodeKind::Instance { m, .. } => {
+                        // The asset scales too, so only the offset changes.
+                        m[4] *= k;
+                        m[5] *= k;
                     }
                     _ => {}
                 }
@@ -906,7 +960,7 @@ impl Project {
     /// Adds a canvas. Without a position, it goes right of the last one.
     pub fn add_canvas(&mut self, at: Option<(f64, f64)>, name: Option<&str>) -> u32 {
         let s = self.settings.size;
-        let (x, y) = at.unwrap_or_else(|| match self.canvases.last() {
+        let (x, y) = at.unwrap_or_else(|| match self.canvases.iter().filter(|c| !c.asset).last() {
             Some(c) => (c.x + s * (1.0 + CANVAS_GAP), c.y),
             None => (0.0, 0.0),
         });
@@ -915,7 +969,7 @@ impl Project {
             None => Self::unique("Icon", self.canvases.iter().map(|c| c.name.clone())),
         };
         let id = self.next();
-        self.canvases.push(Canvas { id, name, x: x.round(), y: y.round() });
+        self.canvases.push(Canvas { id, name, x: x.round(), y: y.round(), asset: false });
         id
     }
 
@@ -934,11 +988,17 @@ impl Project {
         Ok(())
     }
 
-    /// Removes a canvas and everything drawn on it.
+    /// Removes a canvas and everything drawn on it (for an asset, every
+    /// placement of it too).
     pub fn delete_canvas(&mut self, id: u32) -> Result<(), Error> {
         self.canvas(id)?;
         self.canvases.retain(|c| c.id != id);
-        let gone: Vec<u32> = self.nodes.iter().filter(|n| n.canvas == id).map(|n| n.id).collect();
+        let gone: Vec<u32> = self
+            .nodes
+            .iter()
+            .filter(|n| n.canvas == id || matches!(n.kind, NodeKind::Instance { asset, .. } if asset == id))
+            .map(|n| n.id)
+            .collect();
         self.delete_nodes(&gone);
         Ok(())
     }
@@ -947,8 +1007,13 @@ impl Project {
     pub fn duplicate_canvas(&mut self, id: u32) -> Result<u32, Error> {
         let c = self.canvas(id)?.clone();
         let s = self.settings.size;
-        let name = Self::unique(&format!("{} copy", c.name), self.canvases.iter().map(|c| c.name.clone()));
+        let name = Self::unique(&format!("{} copy", c.name), self.canvases.iter().filter(|o| o.asset == c.asset).map(|c| c.name.clone()));
         let new = self.add_canvas(Some((c.x + s * (1.0 + CANVAS_GAP), c.y)), Some(&name));
+        if c.asset {
+            if let Some(n) = self.canvases.iter_mut().find(|x| x.id == new) {
+                (n.x, n.y, n.asset) = (0.0, 0.0, true);
+            }
+        }
         let roots: Vec<u32> = self.nodes.iter().filter(|n| n.canvas == id && self.is_root(n.id)).map(|n| n.id).collect();
         self.copy_nodes(&roots, new, 0.0, 0.0, 0.0)?;
         Ok(new)
@@ -1308,14 +1373,21 @@ impl Project {
     pub fn copy_nodes(&mut self, ids: &[u32], canvas: u32, dx: f64, dy: f64, gy: f64) -> Result<Vec<u32>, Error> {
         self.canvas(canvas)?;
         let all = self.subtree(ids);
+        for id in &all {
+            if let NodeKind::Instance { asset, .. } = self.node(*id)?.kind {
+                if self.draws_asset(asset, canvas) {
+                    return Err(Error::AssetLoop);
+                }
+            }
+        }
         let mut map: BTreeMap<u32, u32> = BTreeMap::new();
         for id in &all {
             let mut n = self.node(*id)?.clone();
             match &mut n.kind {
                 NodeKind::Shape { geom } => geom.translate(dx, dy),
-                NodeKind::Instance { left, top, .. } => {
-                    *left += dx;
-                    *top += dy;
+                NodeKind::Instance { m, .. } => {
+                    m[4] += dx;
+                    m[5] += dy;
                 }
                 NodeKind::Cloner { cx, cy, .. } | NodeKind::Symmetry { cx, cy, .. } => {
                     *cx += dx;
@@ -1376,9 +1448,9 @@ impl Project {
                     geom.translate(dx, dy);
                     *geom = geom.clone().clean();
                 }
-                NodeKind::Instance { left, top, .. } => {
-                    *left += dx;
-                    *top += dy;
+                NodeKind::Instance { m, .. } => {
+                    m[4] += dx;
+                    m[5] += dy;
                 }
                 _ => {}
             }
@@ -1388,7 +1460,7 @@ impl Project {
 
     /// Fits one shape to a box (canvas px). Instances keep their aspect.
     pub fn set_box(&mut self, id: u32, x: f64, y: f64, w: f64, h: f64) -> Result<(), Error> {
-        let assets = self.assets.clone();
+        let b = if matches!(self.node(id)?.kind, NodeKind::Instance { .. }) { self.bbox_of(id) } else { Bbox::empty() };
         match &mut self.node_mut(id)?.kind {
             NodeKind::Shape { geom } => {
                 let line = matches!(geom, Geom::Line { .. });
@@ -1396,12 +1468,15 @@ impl Project {
                 geom.fit(Bbox { x, y, w: floor(w), h: floor(h) });
                 *geom = geom.clone().clean();
             }
-            NodeKind::Instance { asset, left: ix, top: iy, scale } => {
-                let a = assets.iter().find(|a| a.id == *asset).ok_or(Error::NoAsset(*asset))?;
-                let s = if a.w >= a.h && a.w > 0.0 { w / a.w } else if a.h > 0.0 { h / a.h } else { 1.0 };
-                *scale = s.max(MIN_SIDE / a.w.max(a.h).max(1e-9));
-                *ix = x;
-                *iy = y;
+            NodeKind::Instance { m, .. } => {
+                // Maps its current box onto the new one; the shapes inside re-fit.
+                if b.is_empty() {
+                    return Ok(());
+                }
+                let k = |to: f64, from: f64| if from.abs() < 1e-9 { 1.0 } else { to.max(MIN_SIDE) / from };
+                let (sx, sy) = (k(w, b.w), k(h, b.h));
+                let fit = Affine { a: sx, b: 0.0, c: 0.0, d: sy, e: x - b.x * sx, f: y - b.y * sy };
+                *m = arr(&fit.after(&aff(m)));
             }
             _ => return Err(Error::NotAShape(id)),
         }
@@ -1432,22 +1507,14 @@ impl Project {
         }
         let inputs: Vec<u32> = self.edges.iter().filter(|e| e.to == id).map(|e| e.from).collect();
         let size = self.settings.size;
-        let assets = self.assets.clone();
         let kind = self.node(id)?.kind.clone();
         match kind {
             NodeKind::Shape { mut geom } => {
                 geom.affine(&m);
                 self.node_mut(id)?.kind = NodeKind::Shape { geom: geom.clean() };
             }
-            NodeKind::Instance { asset, left, top, scale } => {
-                // Assets only move and scale evenly.
-                let a = assets.iter().find(|a| a.id == asset).ok_or(Error::NoAsset(asset))?;
-                let (w, h) = (a.w * scale, a.h * scale);
-                let c = m.apply(pt(left + w / 2.0, top + h / 2.0));
-                let k = (m.a * m.d - m.b * m.c).abs().sqrt();
-                let s = (scale * k).max(MIN_SIDE / a.w.max(a.h).max(1e-9));
-                let r = |v: f64| (v * 1000.0).round() / 1000.0;
-                self.node_mut(id)?.kind = NodeKind::Instance { asset, left: r(c.x - a.w * s / 2.0), top: r(c.y - a.h * s / 2.0), scale: s };
+            NodeKind::Instance { asset, m: im } => {
+                self.node_mut(id)?.kind = NodeKind::Instance { asset, m: arr(&m.after(&aff(&im))) };
             }
             NodeKind::Isometric { face, angle } => {
                 // Find the map M for the input with iso(M x) = m(iso(x)), then
@@ -1528,9 +1595,18 @@ impl Project {
         };
         let (kind, base) = if let Some(aid) = asset {
             let a = self.asset(aid)?.clone();
-            let s = (b.w / a.w.max(1e-9)).min(b.h / a.h.max(1e-9));
-            let (w, h) = (a.w * s, a.h * s);
-            (NodeKind::Instance { asset: aid, left: b.x + (b.w - w) / 2.0, top: b.y + (b.h - h) / 2.0, scale: s }, a.name.clone())
+            if self.draws_asset(aid, n.canvas) {
+                return Err(Error::AssetLoop);
+            }
+            let ab = self.asset_box(aid);
+            let m = if ab.is_empty() {
+                IDENT
+            } else {
+                let s = (b.w / ab.w.max(1e-9)).min(b.h / ab.h.max(1e-9));
+                let (c0, c1) = (ab.center(), b.center());
+                arr(&Affine { a: s, b: 0.0, c: 0.0, d: s, e: c1.x - c0.x * s, f: c1.y - c0.y * s })
+            };
+            (NodeKind::Instance { asset: aid, m }, a.name.clone())
         } else {
             let (x, y, w, h) = (b.x, b.y, b.w.max(MIN_SIDE), b.h.max(MIN_SIDE));
             let geom = match shape {
@@ -1570,54 +1646,156 @@ impl Project {
 
     // ----- assets -----
 
-    /// Saves what a node draws (a shape, or a whole boolean) as an asset.
+    /// Does drawing `asset` draw the canvas `target` (it is it, or it holds
+    /// an instance that does)? Placing `asset` on `target` would then loop.
+    pub fn draws_asset(&self, asset: u32, target: u32) -> bool {
+        fn walk(p: &Project, a: u32, target: u32, seen: &mut BTreeSet<u32>) -> bool {
+            if a == target {
+                return true;
+            }
+            if !seen.insert(a) {
+                return false;
+            }
+            p.nodes.iter().any(|n| n.canvas == a && matches!(n.kind, NodeKind::Instance { asset, .. } if walk(p, asset, target, seen)))
+        }
+        walk(self, asset, target, &mut BTreeSet::new())
+    }
+
+    /// What an asset's canvas draws, mapped by `m`. Shapes inside re-fit
+    /// the map, the way they do when transformed on a canvas.
+    fn asset_pieces(&self, asset: u32, m: Affine) -> Vec<Piece> {
+        if self.nest >= MAX_NEST || self.asset(asset).is_err() {
+            return vec![];
+        }
+        let assets: BTreeSet<u32> = self.canvases.iter().filter(|c| c.asset).map(|c| c.id).collect();
+        let nodes: Vec<Node> = self.nodes.iter().filter(|n| assets.contains(&n.canvas)).cloned().collect();
+        let ids: BTreeSet<u32> = nodes.iter().map(|n| n.id).collect();
+        let mut inner = Project {
+            format: self.format,
+            settings: self.settings.clone(),
+            canvases: self.canvases.iter().filter(|c| c.asset).cloned().collect(),
+            nodes,
+            edges: self.edges.iter().filter(|e| ids.contains(&e.to)).cloned().collect(),
+            hidden: self.hidden.clone(),
+            next_id: self.next_id,
+            nest: self.nest + 1,
+        };
+        let roots = inner.roots_on(asset);
+        if aff(&IDENT) != m {
+            let _ = inner.transform(&roots, m);
+        }
+        roots.iter().filter_map(|r| inner.eval(*r, 0)).flat_map(|t| inner.resolve(&t, true)).collect()
+    }
+
+    /// The box of what an asset draws, in its own canvas px.
+    fn asset_box(&self, asset: u32) -> Bbox {
+        let mut b = Bbox::empty();
+        self.asset_pieces(asset, aff(&IDENT)).iter().for_each(|p| b.union(p.path.bbox()));
+        b
+    }
+
+    /// Turns what a node draws (a shape, or a whole boolean) into an asset:
+    /// the node and everything feeding it move to a new asset canvas, and an
+    /// instance takes its place, wired the same way. Returns the asset.
     pub fn save_asset(&mut self, node: u32, name: Option<&str>) -> Result<u32, Error> {
         let n = self.node(node)?.clone();
-        let tree = self.eval(node, 0).ok_or(Error::NoNode(node))?;
-        let pieces = self.resolve(&tree, false);
-        let mut b = Bbox::empty();
-        let mut paths = vec![];
-        for p in &pieces {
-            b.union(p.path.bbox());
-        }
-        for p in &pieces {
-            let mut path = p.path.clone();
-            path.segs = path.segs.iter().map(|s| s.transform(|q| pt(q.x - b.x, q.y - b.y), 1.0, 0)).collect();
-            paths.push(path.to_d());
-        }
-        if b.is_empty() {
+        if self.bbox_of(node).is_empty() {
             return Err(Error::NotAShape(node));
         }
-        let name = Self::unique(name.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&n.name), self.assets.iter().map(|a| a.name.clone()));
+        let name = Self::unique(
+            name.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&n.name),
+            self.canvases.iter().filter(|c| c.asset).map(|c| c.name.clone()),
+        );
         let id = self.next();
-        self.assets.push(Asset { id, name, w: (b.w * 1000.0).round() / 1000.0, h: (b.h * 1000.0).round() / 1000.0, paths });
+        self.canvases.push(Canvas { id, name: name.clone(), x: 0.0, y: 0.0, asset: true });
+        for k in self.subtree(&[node]) {
+            self.node_mut(k)?.canvas = id;
+        }
+        let inst = self.next();
+        let inst_name = self.auto_name(n.canvas, &name);
+        let at = self.nodes.iter().position(|x| x.id == node).unwrap_or(self.nodes.len());
+        self.nodes.insert(at, Node { id: inst, canvas: n.canvas, name: inst_name, x: n.x, y: n.y, kind: NodeKind::Instance { asset: id, m: IDENT } });
+        for e in self.edges.iter_mut().filter(|e| e.from == node) {
+            e.from = inst;
+        }
+        if self.hidden.remove(&node) {
+            self.hidden.insert(inst);
+        }
         Ok(id)
     }
 
-    pub fn rename_asset(&mut self, id: u32, name: &str) -> Result<(), Error> {
-        let a = self.assets.iter_mut().find(|a| a.id == id).ok_or(Error::NoAsset(id))?;
-        if !name.trim().is_empty() {
-            a.name = name.trim().to_string();
+    /// Replaces an instance with a plain copy of what its asset draws, wired
+    /// the same way (several layers come grouped). Returns the new node.
+    pub fn detach(&mut self, id: u32) -> Result<u32, Error> {
+        let n = self.node(id)?.clone();
+        let NodeKind::Instance { asset, m } = n.kind else { return Err(Error::NotAShape(id)) };
+        let roots = self.roots_on(asset);
+        if roots.is_empty() {
+            return Err(Error::NotAShape(id));
         }
-        Ok(())
+        let copies = self.copy_nodes(&roots, n.canvas, 0.0, 0.0, 0.0)?;
+        if m != IDENT {
+            self.transform(&copies, aff(&m))?;
+        }
+        let mut made = self.subtree(&copies);
+        let out = if copies.len() == 1 {
+            copies[0]
+        } else {
+            let g = self.add_op(n.canvas, NodeKind::Group { open: false }, n.x, n.y)?;
+            self.set_inputs(g, &copies);
+            made.push(g);
+            g
+        };
+        // In the node editor, the copy ends where the instance was.
+        let (ox, oy) = { let o = self.node(out)?; (o.x, o.y) };
+        if copies.len() == 1 {
+            for k in &made {
+                let x = self.node_mut(*k)?;
+                x.x += n.x - ox;
+                x.y += n.y - oy;
+            }
+        } else {
+            for k in made.iter().filter(|k| **k != out) {
+                let x = self.node_mut(*k)?;
+                x.x -= 230.0;
+            }
+        }
+        for e in self.edges.iter_mut().filter(|e| e.from == id) {
+            e.from = out;
+        }
+        if self.hidden.contains(&id) {
+            self.hidden.insert(out);
+        }
+        self.place_in_order(&made, id);
+        self.delete_nodes(&[id]);
+        Ok(out)
     }
 
-    /// Removes an asset and every placed copy of it.
+    pub fn rename_asset(&mut self, id: u32, name: &str) -> Result<(), Error> {
+        self.asset(id)?;
+        self.rename_canvas(id, name)
+    }
+
+    /// Removes an asset and every placement of it.
     pub fn delete_asset(&mut self, id: u32) -> Result<(), Error> {
         self.asset(id)?;
-        self.assets.retain(|a| a.id != id);
-        let gone: Vec<u32> = self.nodes.iter().filter(|n| matches!(n.kind, NodeKind::Instance { asset, .. } if asset == id)).map(|n| n.id).collect();
-        self.delete_nodes(&gone);
-        Ok(())
+        self.delete_canvas(id)
     }
 
-    /// Places an asset on a canvas with its center at (cx, cy), at natural size.
+    /// Places an asset on a canvas with its drawing's center at (cx, cy),
+    /// at natural size.
     pub fn place_asset(&mut self, asset: u32, canvas: u32, cx: f64, cy: f64) -> Result<u32, Error> {
         self.canvas(canvas)?;
         let a = self.asset(asset)?.clone();
+        if self.draws_asset(asset, canvas) {
+            return Err(Error::AssetLoop);
+        }
+        let b = self.asset_box(asset);
+        let c = if b.is_empty() { pt(self.settings.size / 2.0, self.settings.size / 2.0) } else { b.center() };
+        // Whole pixels, so the asset stays on its own grid.
+        let m = [1.0, 0.0, 0.0, 1.0, (cx - c.x).round(), (cy - c.y).round()];
         let name = self.auto_name(canvas, &a.name);
-        let (x, y) = (((cx - a.w / 2.0) * 4.0).round() / 4.0, ((cy - a.h / 2.0) * 4.0).round() / 4.0);
-        Ok(self.push_node(canvas, NodeKind::Instance { asset, left: x, top: y, scale: 1.0 }, name, None))
+        Ok(self.push_node(canvas, NodeKind::Instance { asset, m }, name, None))
     }
 
     // ----- evaluation -----
@@ -1625,15 +1803,15 @@ impl Project {
     fn leaf_parts(&self, n: &Node) -> Vec<Part> {
         match &n.kind {
             NodeKind::Shape { geom } => geom.parts(self.settings.radius),
-            NodeKind::Instance { asset, left, top, scale } => {
-                let Ok(a) = self.asset(*asset) else { return vec![] };
-                let (x, y, k) = (*left, *top, *scale);
-                a.paths
-                    .iter()
-                    .flat_map(|d| parse_d(d))
-                    .map(|p| Part::Path(Path { segs: p.segs.iter().map(|s| s.transform(|q| pt(x + q.x * k, y + q.y * k), k, 0)).collect(), closed: p.closed }))
-                    .collect()
-            }
+            NodeKind::Instance { asset, m } => self
+                .asset_pieces(*asset, aff(m))
+                .into_iter()
+                .map(|p| match p.clean {
+                    Some(Element::Rect { x, y, w, h, rx }) => Part::Rect { x, y, w, h, rx },
+                    Some(Element::Circle { cx, cy, r }) => Part::Circle { c: pt(cx, cy), r },
+                    _ => Part::Path(p.path),
+                })
+                .collect(),
             _ => vec![],
         }
     }
@@ -1872,7 +2050,7 @@ impl Project {
         }
         layers.reverse();
         let elements: Vec<Element> = render.iter().flat_map(|i| i.elements.clone()).collect();
-        CanvasView { id: c.id, name: c.name.clone(), x: c.x, y: c.y, layers, svg: self.svg_of(&elements), render, boxes }
+        CanvasView { id: c.id, name: c.name.clone(), x: c.x, y: c.y, asset: c.asset, layers, svg: self.svg_of(&elements), render, boxes }
     }
 
     pub fn export_svg(&self, canvas: u32) -> Result<String, Error> {
@@ -1903,17 +2081,26 @@ impl Project {
             }
         }
         let assets = self
-            .assets
+            .canvases
             .iter()
+            .filter(|c| c.asset)
             .map(|a| {
-                let pieces: Vec<Piece> = a.paths.iter().flat_map(|d| parse_d(d)).map(|path| Piece { shape: 0, path, clean: None, corners: None }).collect();
+                let pieces = self.asset_pieces(a.id, aff(&IDENT));
+                let mut b = Bbox::empty();
+                pieces.iter().for_each(|p| b.union(p.path.bbox()));
+                let uses: Vec<&Node> = self.nodes.iter().filter(|n| matches!(n.kind, NodeKind::Instance { asset, .. } if asset == a.id)).collect();
+                let mut used_in: Vec<u32> = self.canvases.iter().filter(|c| uses.iter().any(|n| n.canvas == c.id)).map(|c| c.id).collect();
+                used_in.sort_by_key(|c| self.canvas(*c).map(|c| c.asset).unwrap_or(true));
+                let icons = self.canvases.iter().filter(|c| !c.asset && self.nodes.iter().any(|n| n.canvas == c.id && matches!(n.kind, NodeKind::Instance { asset, .. } if self.draws_asset(asset, a.id)))).map(|c| c.id).collect();
                 AssetView {
                     id: a.id,
                     name: a.name.clone(),
-                    w: a.w,
-                    h: a.h,
+                    w: if b.is_empty() { 0.0 } else { (b.w * 1000.0).round() / 1000.0 },
+                    h: if b.is_empty() { 0.0 } else { (b.h * 1000.0).round() / 1000.0 },
                     svg: self.thumb(&pieces),
-                    uses: self.nodes.iter().filter(|n| matches!(n.kind, NodeKind::Instance { asset, .. } if asset == a.id)).count(),
+                    uses: uses.len(),
+                    used_in,
+                    icons,
                 }
             })
             .collect();
