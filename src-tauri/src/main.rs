@@ -1,157 +1,72 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use icon_core::{library, BoolOp, Element, Workspace, WorkspaceView};
-use serde::Serialize;
+//! Tauri shell. Editing and files live in `icon_core::store::Workspace`: every
+//! file is saved after every change in the app's files folder, and the last
+//! one reopens on launch. This file adds the native dialogs (exports, reveal).
+
+use icon_core::store::Workspace;
+use serde_json::Value;
 use std::sync::Mutex;
-use tauri::State;
+use tauri::{AppHandle, Manager, State};
+use tauri_plugin_dialog::DialogExt;
 
 struct AppState(Mutex<Workspace>);
-type Res<T> = Result<T, String>;
 
-#[derive(Serialize)]
-struct LibraryItem {
-    id: &'static str,
-    name: &'static str,
-    category: &'static str,
-    svg: String,
-    directions: Vec<u8>,
-    default_direction: u8,
-    span: f64,
-    min_size: i32,
-    max_size: i32,
-    size_step: i32,
-}
-
-#[derive(Serialize)]
-struct Library {
-    categories: &'static [library::Category],
-    primitives: Vec<LibraryItem>,
-}
-
+/// Editing and file commands.
 #[tauri::command]
-fn get_library() -> Library {
-    Library {
-        categories: library::CATEGORIES,
-        primitives: library::PRIMITIVES
-            .iter()
-            .map(|p| {
-                let mut w = Workspace::new();
-                let a = w.artboards[0].id;
-                w.add_shape(a, p.id).unwrap();
-                let svg: String = w.view().artboards[0].render[0].elements.iter().map(Element::to_svg).collect();
-                LibraryItem {
-                    id: p.id,
-                    name: p.name,
-                    category: p.category,
-                    svg,
-                    directions: p.directions.allowed(),
-                    default_direction: p.default_direction,
-                    span: p.span,
-                    min_size: library::MIN_SIZE,
-                    max_size: p.max_size(),
-                    size_step: library::SIZE_STEP,
-                }
-            })
-            .collect(),
+fn call(cmd: String, args: Value, state: State<AppState>) -> Result<Value, String> {
+    state.0.lock().unwrap().call(&cmd, &args)
+}
+
+/// Writes every canvas as `<name>.svg` into a folder the user picks.
+#[tauri::command]
+async fn export_all(app: AppHandle, state: State<'_, AppState>) -> Result<Option<String>, String> {
+    let Some(dir) = app.dialog().file().blocking_pick_folder() else { return Ok(None) };
+    let dir = dir.into_path().map_err(|e| e.to_string())?;
+    let ws = state.0.lock().unwrap();
+    let canvases = ws.app.project.view().canvases;
+    for c in &canvases {
+        std::fs::write(dir.join(format!("{}.svg", safe(&c.name))), &c.svg).map_err(|e| e.to_string())?;
     }
-}
-
-fn with<T>(state: &State<AppState>, f: impl FnOnce(&mut Workspace) -> Result<T, icon_core::Error>) -> Res<(T, WorkspaceView)> {
-    let mut w = state.0.lock().unwrap();
-    let t = f(&mut w).map_err(|e| e.to_string())?;
-    Ok((t, w.view()))
+    Ok(Some(format!("Exported {} SVGs to {}", canvases.len(), dir.display())))
 }
 
 #[tauri::command]
-fn get_workspace(state: State<AppState>) -> WorkspaceView {
-    state.0.lock().unwrap().view()
+async fn export_one(canvas: u32, app: AppHandle, state: State<'_, AppState>) -> Result<Option<String>, String> {
+    let (name, svg) = {
+        let ws = state.0.lock().unwrap();
+        let svg = ws.app.project.export_svg(canvas).map_err(|e| e.to_string())?;
+        let name = ws.app.project.canvases.iter().find(|c| c.id == canvas).map(|c| c.name.clone()).unwrap_or("icon".into());
+        (name, svg)
+    };
+    let Some(file) = app.dialog().file().add_filter("SVG", &["svg"]).set_file_name(format!("{}.svg", safe(&name))).blocking_save_file() else { return Ok(None) };
+    let path = file.into_path().map_err(|e| e.to_string())?;
+    std::fs::write(&path, svg).map_err(|e| e.to_string())?;
+    Ok(Some(format!("Saved {}", path.display())))
 }
 
+/// Shows the files folder in Finder.
 #[tauri::command]
-fn add_artboard(state: State<AppState>) -> Res<WorkspaceView> {
-    Ok(with(&state, |w| Ok(w.add_artboard()))?.1)
+fn reveal_files(state: State<AppState>) -> Result<(), String> {
+    let dir = state.0.lock().unwrap().dir().to_path_buf();
+    std::process::Command::new("open").arg(dir).spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-fn add_shape(artboard: u32, primitive: String, state: State<AppState>) -> Res<(u32, WorkspaceView)> {
-    with(&state, |w| w.add_shape(artboard, &primitive))
-}
-
-#[tauri::command]
-fn move_layers(artboard: u32, ids: Vec<u32>, dx: f64, dy: f64, state: State<AppState>) -> Res<WorkspaceView> {
-    Ok(with(&state, |w| w.move_layers(artboard, &ids, dx, dy))?.1)
-}
-
-#[tauri::command]
-fn set_direction(artboard: u32, id: u32, direction: u8, state: State<AppState>) -> Res<WorkspaceView> {
-    Ok(with(&state, |w| w.set_direction(artboard, id, direction))?.1)
-}
-
-#[tauri::command]
-fn set_size(artboard: u32, id: u32, size: i32, state: State<AppState>) -> Res<WorkspaceView> {
-    Ok(with(&state, |w| w.set_size(artboard, id, size))?.1)
-}
-
-#[tauri::command]
-fn set_visible(artboard: u32, id: u32, visible: bool, state: State<AppState>) -> Res<WorkspaceView> {
-    Ok(with(&state, |w| w.set_visible(artboard, id, visible))?.1)
-}
-
-#[tauri::command]
-fn rename(artboard: u32, id: u32, name: String, state: State<AppState>) -> Res<WorkspaceView> {
-    Ok(with(&state, |w| w.rename(artboard, id, &name))?.1)
-}
-
-#[tauri::command]
-fn rename_artboard(artboard: u32, name: String, state: State<AppState>) -> Res<WorkspaceView> {
-    Ok(with(&state, |w| w.rename_artboard(artboard, &name))?.1)
-}
-
-#[tauri::command]
-fn make_boolean(artboard: u32, a: u32, b: u32, state: State<AppState>) -> Res<(u32, WorkspaceView)> {
-    with(&state, |w| w.make_boolean(artboard, a, b))
-}
-
-#[tauri::command]
-fn release_boolean(artboard: u32, id: u32, state: State<AppState>) -> Res<WorkspaceView> {
-    Ok(with(&state, |w| w.release_boolean(artboard, id))?.1)
-}
-
-#[tauri::command]
-fn swap_boolean(artboard: u32, id: u32, state: State<AppState>) -> Res<WorkspaceView> {
-    Ok(with(&state, |w| w.swap_boolean(artboard, id))?.1)
-}
-
-#[tauri::command]
-fn set_boolean(artboard: u32, id: u32, op: BoolOp, gap: f64, state: State<AppState>) -> Res<WorkspaceView> {
-    Ok(with(&state, |w| w.set_boolean(artboard, id, op, gap))?.1)
-}
-
-#[tauri::command]
-fn delete_layers(artboard: u32, ids: Vec<u32>, state: State<AppState>) -> Res<WorkspaceView> {
-    Ok(with(&state, |w| {
-        for id in ids {
-            // A layer may already be gone with its parent; that's fine.
-            let _ = w.delete_layer(artboard, id);
-        }
-        Ok(())
-    })?
-    .1)
-}
-
-#[tauri::command]
-fn export_svg(artboard: u32, state: State<AppState>) -> Res<String> {
-    state.0.lock().unwrap().export_svg(artboard).map_err(|e| e.to_string())
+fn safe(name: &str) -> String {
+    name.chars().map(|c| if c.is_alphanumeric() || "-_ .".contains(c) { c } else { '-' }).collect()
 }
 
 fn main() {
     tauri::Builder::default()
-        .manage(AppState(Mutex::new(Workspace::new())))
-        .invoke_handler(tauri::generate_handler![
-            get_library, get_workspace, add_artboard, add_shape, move_layers, set_direction, set_size,
-            set_visible, rename, rename_artboard, make_boolean, release_boolean, swap_boolean, set_boolean, delete_layers,
-            export_svg
-        ])
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let data_dir = app.path().app_data_dir().unwrap_or_else(|_| std::env::temp_dir().join("icon-builder"));
+            // Files of this version live in their own folder; older families
+            // (autosave.iconfamily next to it) are left untouched.
+            app.manage(AppState(Mutex::new(Workspace::open(data_dir.join("files")))));
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![call, export_all, export_one, reveal_files])
         .run(tauri::generate_context!())
         .expect("error while running Icon Builder");
 }

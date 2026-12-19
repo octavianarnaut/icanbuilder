@@ -1,95 +1,358 @@
-//! Icon Builder core. All geometry lives here, in 24-unit icon space.
-//! The UI only scales it for display; it never owns geometry.
+//! Icon Builder core. All geometry lives here; the UI only draws it.
 //!
-//! Each artboard holds a layer tree. Leaves are parametric shapes; a Boolean
-//! layer combines exactly two children non-destructively. Loose layers never
-//! affect each other: gaps only happen inside a Boolean.
+//! Canvas first: a file holds canvases the user creates. Every shape drawn on
+//! a canvas is a node of its own, with no connections. Wiring nodes into a
+//! Subtract or Union combines them; whatever isn't fed into another node is
+//! drawn on its canvas. Style (stroke, corner radius, caps, joins, color)
+//! comes from the family settings, never from a shape.
+//!
+//! Assets: any node (a shape or a whole boolean) can be saved as an asset.
+//! An asset is a frozen drawing; placing it on a canvas makes an instance
+//! node that can be moved, scaled and wired like any shape.
 
+pub mod api;
 pub mod geom;
-pub mod library;
+pub mod store;
 
-use geom::{fmt, knockout, Path, Pt, Seg};
+use geom::{fmt, knockout, knockout_with, parse_d, pt, Affine, Bbox, Cut, Path, Pt, Seg};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-/// Side length of the icon space, in icon units.
-pub const ICON_SIZE: f64 = 24.0;
-/// Snap step for moving shapes, in icon units.
-pub const GRID_STEP: f64 = 1.0;
-/// Default empty space a Subtract leaves between strokes (Lucide's 2px spacing).
+/// Default empty space a Subtract leaves between strokes, in canvas px.
 pub const DEFAULT_GAP: f64 = 2.0;
+/// Smallest side a resized shape may have, in canvas px.
+pub const MIN_SIDE: f64 = 1.0;
+/// Space between canvases created one after another, in canvas sides.
+const CANVAS_GAP: f64 = 0.75;
+
+// ---------- family settings ----------
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Style {
-    pub stroke_width: f64,
+pub struct Settings {
+    /// Canvas side in px (24 by default, 16 for a small set...).
+    pub size: f64,
+    pub stroke: f64,
     pub linecap: String,
     pub linejoin: String,
+    /// Corner radius of rectangles and polygons, in px.
+    pub radius: f64,
+    pub color: String,
 }
 
-impl Default for Style {
+impl Default for Settings {
     fn default() -> Self {
-        Self { stroke_width: 2.0, linecap: "round".into(), linejoin: "round".into() }
+        Self { size: 24.0, stroke: 2.0, linecap: "round".into(), linejoin: "round".into(), radius: 2.0, color: "currentColor".into() }
     }
 }
 
-// ---------- geometry of one shape ----------
-
-/// Resolved centerline geometry of one shape, in absolute icon units.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Outline {
-    Rect { x: f64, y: f64, w: f64, h: f64, rx: f64 },
-    Circle { c: Pt, r: f64 },
-    Lines(Vec<Path>),
+impl Settings {
+    fn clamped(mut self) -> Self {
+        self.size = self.size.round().clamp(8.0, 128.0);
+        self.stroke = ((self.stroke * 4.0).round() / 4.0).clamp(0.25, 6.0);
+        self.radius = ((self.radius * 4.0).round() / 4.0).clamp(0.0, 12.0);
+        if !["round", "butt", "square"].contains(&self.linecap.as_str()) {
+            self.linecap = "round".into();
+        }
+        if !["round", "miter", "bevel"].contains(&self.linejoin.as_str()) {
+            self.linejoin = "round".into();
+        }
+        if self.color.trim().is_empty() {
+            self.color = "currentColor".into();
+        }
+        self
+    }
 }
 
-impl Outline {
-    fn offset(self, dx: f64, dy: f64) -> Outline {
-        let mv = |p: Pt| geom::pt(p.x + dx, p.y + dy);
+// ---------- drawn geometry ----------
+
+/// One anchor of a pen path. Handles are offsets from the anchor; (0, 0)
+/// means no handle on that side.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Anchor {
+    pub x: f64,
+    pub y: f64,
+    #[serde(default)]
+    pub ix: f64,
+    #[serde(default)]
+    pub iy: f64,
+    #[serde(default)]
+    pub ox: f64,
+    #[serde(default)]
+    pub oy: f64,
+}
+
+impl Anchor {
+    fn p(&self) -> Pt {
+        pt(self.x, self.y)
+    }
+    fn has_in(&self) -> bool {
+        self.ix != 0.0 || self.iy != 0.0
+    }
+    fn has_out(&self) -> bool {
+        self.ox != 0.0 || self.oy != 0.0
+    }
+}
+
+/// A shape as drawn, in canvas px. Boxes are the stroke's centerline.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "shape", rename_all = "lowercase")]
+pub enum Geom {
+    Rect { x: f64, y: f64, w: f64, h: f64 },
+    Ellipse { x: f64, y: f64, w: f64, h: f64 },
+    Line { x1: f64, y1: f64, x2: f64, y2: f64 },
+    /// Regular polygon (3 sides = triangle) stretched to fill its box, point up.
+    Polygon { x: f64, y: f64, w: f64, h: f64, sides: u32 },
+    Path { points: Vec<Anchor>, closed: bool },
+}
+
+impl Geom {
+    pub fn kind_name(&self) -> &'static str {
         match self {
-            Outline::Rect { x, y, w, h, rx } => Outline::Rect { x: x + dx, y: y + dy, w, h, rx },
-            Outline::Circle { c, r } => Outline::Circle { c: mv(c), r },
-            Outline::Lines(ps) => Outline::Lines(
-                ps.into_iter()
-                    .map(|p| Path { segs: p.segs.iter().map(|s| s.transform(mv, 1.0, 0)).collect(), closed: p.closed })
-                    .collect(),
-            ),
+            Geom::Rect { .. } => "Rectangle",
+            Geom::Ellipse { .. } => "Ellipse",
+            Geom::Line { .. } => "Line",
+            Geom::Polygon { sides: 3, .. } => "Triangle",
+            Geom::Polygon { .. } => "Polygon",
+            Geom::Path { .. } => "Path",
         }
     }
 
-    /// Pieces of this outline; rect and circle keep their clean SVG element.
+    /// Corners of a straight-sided closed shape, before rounding.
+    fn sharp_corners(&self) -> Option<Vec<Pt>> {
+        match self {
+            Geom::Polygon { x, y, w, h, sides } => Some(Self::polygon_points(*x, *y, *w, *h, *sides)),
+            Geom::Path { points, closed: true } if points.len() > 2 && points.iter().all(|a| !a.has_in() && !a.has_out()) => {
+                Some(points.iter().map(|a| a.p()).collect())
+            }
+            _ => None,
+        }
+    }
+
+    fn polygon_points(x: f64, y: f64, w: f64, h: f64, sides: u32) -> Vec<Pt> {
+        let n = sides.max(3);
+        let raw: Vec<Pt> = (0..n)
+            .map(|i| {
+                let a = -std::f64::consts::FRAC_PI_2 + std::f64::consts::TAU * i as f64 / n as f64;
+                pt(a.cos(), a.sin())
+            })
+            .collect();
+        let mut b = Bbox::empty();
+        raw.iter().for_each(|p| b.add_pt(*p));
+        raw.iter().map(|p| pt(x + (p.x - b.x) / b.w * w, y + (p.y - b.y) / b.h * h)).collect()
+    }
+
+    /// The centerline, styled with the family corner radius.
+    pub fn parts(&self, radius: f64) -> Vec<Part> {
+        match *self {
+            Geom::Rect { x, y, w, h } => vec![Part::Rect { x, y, w, h, rx: radius.min(w / 2.0).min(h / 2.0).max(0.0) }],
+            Geom::Ellipse { x, y, w, h } => {
+                let c = pt(x + w / 2.0, y + h / 2.0);
+                if (w - h).abs() < 1e-9 {
+                    vec![Part::Circle { c, r: w / 2.0 }]
+                } else {
+                    vec![Part::Path(Path::ellipse(c, w / 2.0, h / 2.0))]
+                }
+            }
+            Geom::Line { x1, y1, x2, y2 } => vec![Part::Path(Path::polyline(&[pt(x1, y1), pt(x2, y2)]))],
+            Geom::Polygon { x, y, w, h, sides } => {
+                vec![Part::Path(Path::rounded_polygon(&Self::polygon_points(x, y, w, h, sides), radius))]
+            }
+            Geom::Path { ref points, closed } => {
+                if points.len() < 2 {
+                    return vec![];
+                }
+                let seg = |a: &Anchor, b: &Anchor| {
+                    if a.has_out() || b.has_in() {
+                        Seg::Cubic(a.p(), pt(a.x + a.ox, a.y + a.oy), pt(b.x + b.ix, b.y + b.iy), b.p())
+                    } else {
+                        Seg::Line(a.p(), b.p())
+                    }
+                };
+                let mut segs: Vec<Seg> = points.windows(2).map(|w| seg(&w[0], &w[1])).collect();
+                if closed && points.len() > 2 {
+                    segs.push(seg(points.last().unwrap(), &points[0]));
+                }
+                vec![Part::Path(Path { segs, closed: closed && points.len() > 2 })]
+            }
+        }
+    }
+
+    pub fn bbox(&self) -> Bbox {
+        match *self {
+            Geom::Rect { x, y, w, h } | Geom::Ellipse { x, y, w, h } | Geom::Polygon { x, y, w, h, .. } => Bbox { x, y, w, h },
+            Geom::Line { x1, y1, x2, y2 } => {
+                let mut b = Bbox::empty();
+                b.add_pt(pt(x1, y1));
+                b.add_pt(pt(x2, y2));
+                b
+            }
+            Geom::Path { .. } => {
+                let mut b = Bbox::empty();
+                for p in self.parts(0.0) {
+                    b.union(p.bbox());
+                }
+                b
+            }
+        }
+    }
+
+    pub fn translate(&mut self, dx: f64, dy: f64) {
+        match self {
+            Geom::Rect { x, y, .. } | Geom::Ellipse { x, y, .. } | Geom::Polygon { x, y, .. } => {
+                *x += dx;
+                *y += dy;
+            }
+            Geom::Line { x1, y1, x2, y2 } => {
+                *x1 += dx;
+                *y1 += dy;
+                *x2 += dx;
+                *y2 += dy;
+            }
+            Geom::Path { points, .. } => points.iter_mut().for_each(|a| {
+                a.x += dx;
+                a.y += dy;
+            }),
+        }
+    }
+
+    /// Scales about the origin (used when the canvas size changes).
+    fn scale(&mut self, k: f64) {
+        let b = self.bbox();
+        self.fit(Bbox { x: b.x * k, y: b.y * k, w: b.w * k, h: b.h * k });
+    }
+
+    /// Maps the shape from its box onto `to`.
+    pub fn fit(&mut self, to: Bbox) {
+        let from = self.bbox();
+        if from.is_empty() {
+            return;
+        }
+        let map = |v: f64, o0: f64, s0: f64, o1: f64, s1: f64| if s0.abs() < 1e-9 { v - o0 + o1 } else { o1 + (v - o0) / s0 * s1 };
+        let mx = |v: f64| map(v, from.x, from.w, to.x, to.w);
+        let my = |v: f64| map(v, from.y, from.h, to.y, to.h);
+        let kx = if from.w.abs() < 1e-9 { 1.0 } else { to.w / from.w };
+        let ky = if from.h.abs() < 1e-9 { 1.0 } else { to.h / from.h };
+        match self {
+            Geom::Rect { x, y, w, h } | Geom::Ellipse { x, y, w, h } | Geom::Polygon { x, y, w, h, .. } => {
+                *x = to.x;
+                *y = to.y;
+                *w = to.w.max(0.0);
+                *h = to.h.max(0.0);
+            }
+            Geom::Line { x1, y1, x2, y2 } => {
+                *x1 = mx(*x1);
+                *y1 = my(*y1);
+                *x2 = mx(*x2);
+                *y2 = my(*y2);
+            }
+            Geom::Path { points, .. } => points.iter_mut().for_each(|a| {
+                a.x = mx(a.x);
+                a.y = my(a.y);
+                a.ix *= kx;
+                a.iy *= ky;
+                a.ox *= kx;
+                a.oy *= ky;
+            }),
+        }
+    }
+
+    fn clean(mut self) -> Self {
+        let r = |v: &mut f64| *v = (*v * 1000.0).round() / 1000.0;
+        match &mut self {
+            Geom::Rect { x, y, w, h } | Geom::Ellipse { x, y, w, h } | Geom::Polygon { x, y, w, h, .. } => {
+                for v in [x, y, w, h] {
+                    r(v);
+                }
+            }
+            Geom::Line { x1, y1, x2, y2 } => {
+                for v in [x1, y1, x2, y2] {
+                    r(v);
+                }
+            }
+            Geom::Path { points, .. } => {
+                for a in points.iter_mut() {
+                    for v in [&mut a.x, &mut a.y, &mut a.ix, &mut a.iy, &mut a.ox, &mut a.oy] {
+                        r(v);
+                    }
+                }
+            }
+        }
+        if let Geom::Polygon { sides, .. } = &mut self {
+            *sides = (*sides).clamp(3, 12);
+        }
+        self
+    }
+}
+
+// ---------- geometry of one node ----------
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Part {
+    Rect { x: f64, y: f64, w: f64, h: f64, rx: f64 },
+    Circle { c: Pt, r: f64 },
+    Path(Path),
+}
+
+impl Part {
+    pub fn bbox(&self) -> Bbox {
+        match self {
+            Part::Rect { x, y, w, h, .. } => Bbox { x: *x, y: *y, w: *w, h: *h },
+            Part::Circle { c, r } => Bbox { x: c.x - r, y: c.y - r, w: 2.0 * r, h: 2.0 * r },
+            Part::Path(p) => p.bbox(),
+        }
+    }
+
     fn pieces(&self, shape: u32) -> Vec<Piece> {
         match *self {
-            Outline::Rect { x, y, w, h, rx } => vec![Piece {
+            Part::Rect { x, y, w, h, rx } => vec![Piece {
                 shape,
                 path: Path::rounded_rect(x, y, w, h, rx),
                 clean: Some(Element::Rect { x, y, w, h, rx }),
+                corners: Some(vec![pt(x, y), pt(x + w, y), pt(x + w, y + h), pt(x, y + h)]),
             }],
-            Outline::Circle { c, r } => vec![Piece {
+            Part::Circle { c, r } => vec![Piece {
                 shape,
                 path: Path::circle(c, r),
                 clean: Some(Element::Circle { cx: c.x, cy: c.y, r }),
+                corners: None,
             }],
-            Outline::Lines(ref ps) => ps.iter().map(|p| Piece { shape, path: p.clone(), clean: None }).collect(),
+            Part::Path(ref p) => vec![Piece { shape, path: p.clone(), clean: None, corners: None }],
         }
     }
 }
 
-/// A run of stroke that came from one shape leaf.
+/// A run of stroke that came from one leaf node.
 #[derive(Debug, Clone)]
 struct Piece {
     shape: u32,
     path: Path,
     /// Untouched rect/circle, emitted as a plain element instead of a path.
     clean: Option<Element>,
+    /// For a closed straight-sided shape: its corners before rounding, so
+    /// an outline union can merge areas and round the result once.
+    corners: Option<Vec<Pt>>,
 }
 
 impl Piece {
+    fn mapped(&self, m: &Affine) -> Piece {
+        let clean = if m.is_translation() {
+            self.clean.as_ref().map(|c| match *c {
+                Element::Rect { x, y, w, h, rx } => Element::Rect { x: x + m.e, y: y + m.f, w, h, rx },
+                Element::Circle { cx, cy, r } => Element::Circle { cx: cx + m.e, cy: cy + m.f, r },
+                ref e => e.clone(),
+            })
+        } else {
+            None
+        };
+        Piece { shape: self.shape, path: self.path.affine(m), clean, corners: self.corners.as_ref().map(|c| c.iter().map(|p| m.apply(*p)).collect()) }
+    }
+
     fn element(&self) -> Element {
         self.clean.clone().unwrap_or_else(|| Element::Path { d: self.path.to_d() })
     }
 }
 
-/// One drawable SVG element, in icon units.
+/// One drawable SVG element, in canvas px.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Element {
@@ -101,272 +364,404 @@ pub enum Element {
 impl Element {
     pub fn to_svg(&self) -> String {
         match self {
-            Element::Rect { x, y, w, h, rx } => format!(
-                r#"<rect x="{}" y="{}" width="{}" height="{}" rx="{}"/>"#,
-                fmt(*x), fmt(*y), fmt(*w), fmt(*h), fmt(*rx)
-            ),
-            Element::Circle { cx, cy, r } => {
-                format!(r#"<circle cx="{}" cy="{}" r="{}"/>"#, fmt(*cx), fmt(*cy), fmt(*r))
+            Element::Rect { x, y, w, h, rx } => {
+                let rx = if *rx > 0.0 { format!(r#" rx="{}""#, fmt(*rx)) } else { String::new() };
+                format!(r#"<rect x="{}" y="{}" width="{}" height="{}"{}/>"#, fmt(*x), fmt(*y), fmt(*w), fmt(*h), rx)
             }
+            Element::Circle { cx, cy, r } => format!(r#"<circle cx="{}" cy="{}" r="{}"/>"#, fmt(*cx), fmt(*cy), fmt(*r)),
             Element::Path { d } => format!(r#"<path d="{}"/>"#, d),
+        }
+    }
+    fn to_path(&self) -> String {
+        match self {
+            Element::Rect { x, y, w, h, rx } => Path::rounded_rect(*x, *y, *w, *h, *rx).to_d(),
+            Element::Circle { cx, cy, r } => Path::circle(pt(*cx, *cy), *r).to_d(),
+            Element::Path { d } => d.clone(),
         }
     }
 }
 
-// ---------- layers ----------
+// ---------- the file ----------
 
-/// A placed primitive: offset (x, y) in icon units, direction octant, size step.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Shape {
-    pub primitive: String,
+pub struct Canvas {
+    pub id: u32,
+    pub name: String,
+    /// Position on the board, in canvas px.
     pub x: f64,
     pub y: f64,
-    pub direction: u8,
-    pub size: i32,
 }
 
-impl Shape {
-    pub fn outline(&self) -> Outline {
-        let p = library::get(&self.primitive).expect("known primitive");
-        p.outline(self.direction, self.size).offset(self.x, self.y)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum BoolOp {
-    /// The upper child cuts gaps in the lower child; both stay visible.
-    Subtract,
-}
-
-/// Exactly two children, stored bottom to top: `children[1]` acts on `children[0]`.
+/// A saved drawing: centerline paths with their box's top-left at (0, 0).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Boolean {
-    pub op: BoolOp,
-    pub gap: f64,
-    pub children: Vec<Layer>,
+pub struct Asset {
+    pub id: u32,
+    pub name: String,
+    pub w: f64,
+    pub h: f64,
+    pub paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
-pub enum LayerKind {
-    Shape(Shape),
-    Boolean(Boolean),
+pub enum NodeKind {
+    /// A shape drawn on the canvas.
+    Shape { geom: Geom },
+    /// A placed asset: top-left corner and uniform scale.
+    Instance { asset: u32, left: f64, top: f64, scale: f64 },
+    /// Boolean of two inputs. "subtract": input 0 is the base, input 1 the
+    /// cutter, which leaves `gap` of space in the base. "union": both drawn as they are.
+    /// Subtract options: `linked` uses `gap` on every side, else `sides`
+    /// (left, right, top, bottom; 0 = join there). `stubs` keeps ends the
+    /// cut would shorten below `stub` px. `hollow`: closed cutters are empty
+    /// inside, so nothing shows through.
+    Boolean {
+        op: String,
+        gap: f64,
+        #[serde(default = "yes")]
+        linked: bool,
+        #[serde(default = "one_each")]
+        sides: [f64; 4],
+        #[serde(default = "yes")]
+        stubs: bool,
+        #[serde(default = "two")]
+        stub: f64,
+        #[serde(default)]
+        hollow: bool,
+        /// Union only: merge the shapes' areas and draw just the outline.
+        #[serde(default)]
+        outline: bool,
+    },
+    /// Repeats its input: "linear" (count copies, each moved by dx, dy),
+    /// "grid" (cols × rows, dx and dy apart) or "radial" (count copies turned
+    /// around cx, cy, the first turned by `start` degrees). With `occlude`, copies in front hide the ones behind,
+    /// leaving `gap` of space.
+    Cloner {
+        mode: String,
+        count: u32,
+        cols: u32,
+        rows: u32,
+        dx: f64,
+        dy: f64,
+        cx: f64,
+        cy: f64,
+        #[serde(default)]
+        start: f64,
+        /// The first copy is in front instead of the last.
+        #[serde(default)]
+        reverse: bool,
+        occlude: bool,
+        gap: f64,
+    },
+    /// Projects its input onto an isometric face ("top", "left", "right"),
+    /// about the input's center. `angle` is the slope of the receding axes.
+    Isometric { face: String, angle: f64 },
+    /// Mirrors its input: "left-right" (across a vertical line), "top-bottom"
+    /// (across a horizontal line) or "both". The mirror lines go through
+    /// the canvas center ("canvas"), the input's center ("shape") or cx, cy ("point").
+    Symmetry { mode: String, around: String, cx: f64, cy: f64 },
+    /// Bundles any number of inputs into one output without changing them:
+    /// downstream nodes treat the group as one shape. Input 0 draws at the
+    /// back. `open`: the node editor shows the members.
+    Group {
+        #[serde(default)]
+        open: bool,
+    },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Layer {
-    pub id: u32,
-    pub name: String,
-    pub visible: bool,
-    #[serde(flatten)]
-    pub kind: LayerKind,
+fn yes() -> bool {
+    true
+}
+fn one_each() -> [f64; 4] {
+    [DEFAULT_GAP; 4]
+}
+fn two() -> f64 {
+    2.0
 }
 
-impl Layer {
-    fn children(&self) -> &[Layer] {
-        match &self.kind {
-            LayerKind::Boolean(b) => &b.children,
-            LayerKind::Shape(_) => &[],
+/// Least gap a kept stub keeps from the cutter.
+const STUB_GAP: f64 = 0.5;
+
+/// Most inputs a group takes.
+pub const GROUP_MAX: u32 = 256;
+
+impl NodeKind {
+    pub fn inputs(&self) -> u32 {
+        match self {
+            NodeKind::Boolean { .. } => 2,
+            NodeKind::Cloner { .. } | NodeKind::Isometric { .. } | NodeKind::Symmetry { .. } => 1,
+            NodeKind::Group { .. } => GROUP_MAX,
+            _ => 0,
         }
     }
 
-    fn children_mut(&mut self) -> Option<&mut Vec<Layer>> {
-        match &mut self.kind {
-            LayerKind::Boolean(b) => Some(&mut b.children),
-            LayerKind::Shape(_) => None,
-        }
+    pub fn boolean(op: &str) -> NodeKind {
+        NodeKind::Boolean { op: op.into(), gap: DEFAULT_GAP, linked: true, sides: one_each(), stubs: true, stub: two(), hollow: false, outline: false }
+    }
+    pub fn subtract() -> NodeKind {
+        NodeKind::boolean("subtract")
+    }
+    pub fn union() -> NodeKind {
+        NodeKind::boolean("union")
+    }
+    fn is_subtract(&self) -> bool {
+        matches!(self, NodeKind::Boolean { op, .. } if op == "subtract")
     }
 
-    /// Ids of every shape leaf under this layer (itself included).
-    fn leaves(&self, out: &mut BTreeSet<u32>) {
-        match &self.kind {
-            LayerKind::Shape(_) => {
-                out.insert(self.id);
-            }
-            LayerKind::Boolean(b) => b.children.iter().for_each(|c| c.leaves(out)),
+    pub fn cloner(mode: &str, size: f64) -> NodeKind {
+        NodeKind::Cloner {
+            mode: mode.into(),
+            count: if mode == "radial" { 8 } else { 2 },
+            cols: 2,
+            rows: 2,
+            dx: if mode == "grid" { size * 0.4 } else { size / 6.0 },
+            dy: if mode == "grid" { size * 0.4 } else { size / 6.0 },
+            cx: size / 2.0,
+            cy: size / 2.0,
+            start: 0.0,
+            reverse: false,
+            occlude: false,
+            gap: 1.0,
         }
+        .clamped()
     }
 
-    fn contains(&self, id: u32) -> bool {
-        self.id == id || self.children().iter().any(|c| c.contains(id))
-    }
-
-    /// Stroke pieces this layer contributes, bottom to top. Hidden layers contribute nothing.
-    fn resolve(&self, style: &Style) -> Vec<Piece> {
-        if !self.visible {
-            return vec![];
-        }
-        match &self.kind {
-            LayerKind::Shape(s) => s.outline().pieces(self.id),
-            LayerKind::Boolean(b) => {
-                let lower = b.children.first().map(|c| c.resolve(style)).unwrap_or_default();
-                let upper = b.children.get(1).map(|c| c.resolve(style)).unwrap_or_default();
-                match b.op {
-                    BoolOp::Subtract => {
-                        let cutters: Vec<Seg> = upper.iter().flat_map(|p| p.path.segs.iter().copied()).collect();
-                        let clearance = style.stroke_width + b.gap;
-                        let mut out: Vec<Piece> = lower
-                            .into_iter()
-                            .flat_map(|p| match knockout(&p.path, &cutters, clearance) {
-                                None => vec![p],
-                                Some(parts) => parts
-                                    .into_iter()
-                                    .map(|path| Piece { shape: p.shape, path, clean: None })
-                                    .collect(),
-                            })
-                            .collect();
-                        out.extend(upper);
-                        out
-                    }
+    fn clamped(self) -> NodeKind {
+        match self {
+            NodeKind::Cloner { mode, count, cols, rows, dx, dy, cx, cy, start, reverse, occlude, gap } => NodeKind::Cloner {
+                reverse,
+                start: (start * 2.0).round() / 2.0 % 360.0,
+                mode: if ["linear", "grid", "radial"].contains(&mode.as_str()) { mode } else { "linear".into() },
+                count: count.clamp(1, 64),
+                cols: cols.clamp(1, 16),
+                rows: rows.clamp(1, 16),
+                dx: (dx * 4.0).round() / 4.0,
+                dy: (dy * 4.0).round() / 4.0,
+                cx: (cx * 4.0).round() / 4.0,
+                cy: (cy * 4.0).round() / 4.0,
+                occlude,
+                gap: ((gap * 4.0).round() / 4.0).clamp(0.0, 8.0),
+            },
+            NodeKind::Symmetry { mode, around, cx, cy } => NodeKind::Symmetry {
+                mode: if ["left-right", "top-bottom", "both"].contains(&mode.as_str()) { mode } else { "left-right".into() },
+                around: if ["canvas", "shape", "point"].contains(&around.as_str()) { around } else { "canvas".into() },
+                cx: (cx * 4.0).round() / 4.0,
+                cy: (cy * 4.0).round() / 4.0,
+            },
+            NodeKind::Isometric { face, angle } => NodeKind::Isometric {
+                face: if ["top", "left", "right"].contains(&face.as_str()) { face } else { "top".into() },
+                angle: angle.clamp(5.0, 60.0),
+            },
+            NodeKind::Boolean { op, gap, linked, sides, stubs, stub, hollow, outline } => {
+                let q = |v: f64| ((v * 4.0).round() / 4.0).clamp(0.0, 8.0);
+                NodeKind::Boolean {
+                    op: if op == "union" { op } else { "subtract".into() },
+                    gap: q(gap),
+                    linked,
+                    sides: sides.map(q),
+                    stubs,
+                    stub: q(stub),
+                    hollow,
+                    outline,
                 }
             }
+            k => k,
         }
     }
-}
 
-fn find<'a>(layers: &'a [Layer], id: u32) -> Option<&'a Layer> {
-    layers.iter().find_map(|l| if l.id == id { Some(l) } else { find(l.children(), id) })
-}
-
-fn find_mut<'a>(layers: &'a mut [Layer], id: u32) -> Option<&'a mut Layer> {
-    for l in layers.iter_mut() {
-        if l.id == id {
-            return Some(l);
-        }
-        if l.contains(id) {
-            return find_mut(l.children_mut()?, id);
+    /// The copies a Cloner makes, first (back) to last (front).
+    fn clone_maps(&self) -> Vec<Affine> {
+        let NodeKind::Cloner { mode, count, cols, rows, dx, dy, cx, cy, start, .. } = self else { return vec![] };
+        match mode.as_str() {
+            "grid" => (0..*rows).flat_map(|r| (0..*cols).map(move |c| Affine::translate(c as f64 * dx, r as f64 * dy))).collect(),
+            "radial" => (0..*count)
+                .map(|i| Affine::rotate_about(pt(*cx, *cy), start.to_radians() + std::f64::consts::TAU * i as f64 / *count as f64))
+                .collect(),
+            _ => (0..*count).map(|i| Affine::translate(i as f64 * dx, i as f64 * dy)).collect(),
         }
     }
-    None
-}
-
-/// Removes a layer anywhere in the tree. A Boolean left with one child is
-/// replaced by that child, so the tree never holds a half-empty Boolean.
-fn remove(layers: &mut Vec<Layer>, id: u32) -> Option<Layer> {
-    if let Some(i) = layers.iter().position(|l| l.id == id) {
-        return Some(layers.remove(i));
+    fn is_leaf(&self) -> bool {
+        matches!(self, NodeKind::Shape { .. } | NodeKind::Instance { .. })
     }
-    for i in 0..layers.len() {
-        if !layers[i].contains(id) {
-            continue;
-        }
-        let kids = layers[i].children_mut()?;
-        let taken = remove(kids, id);
-        if kids.len() == 1 {
-            let only = kids.pop().unwrap();
-            layers[i] = only;
-        }
-        return taken;
+    pub fn is_group(&self) -> bool {
+        matches!(self, NodeKind::Group { .. })
     }
-    None
 }
-
-// ---------- artboards ----------
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Artboard {
+pub struct Node {
     pub id: u32,
+    /// The canvas this node draws on.
+    pub canvas: u32,
     pub name: String,
-    /// Bottom to top.
-    pub layers: Vec<Layer>,
+    /// Position in the node editor (not on the canvas).
+    pub x: f64,
+    pub y: f64,
+    #[serde(flatten)]
+    pub kind: NodeKind,
 }
 
-/// Drawable output for one shape leaf.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct RenderItem {
-    pub shape: u32,
-    pub elements: Vec<Element>,
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Edge {
+    pub id: u32,
+    pub from: u32,
+    pub to: u32,
+    pub port: u32,
 }
 
-impl Artboard {
-    /// Draw order, bottom to top, grouped by the shape each run came from.
-    pub fn render(&self, style: &Style) -> Vec<RenderItem> {
-        let mut out: Vec<RenderItem> = vec![];
-        for piece in self.layers.iter().flat_map(|l| l.resolve(style)) {
-            match out.last_mut() {
-                Some(item) if item.shape == piece.shape => item.elements.push(piece.element()),
-                _ => out.push(RenderItem { shape: piece.shape, elements: vec![piece.element()] }),
-            }
-        }
-        out
-    }
-
-    pub fn to_svg(&self, style: &Style) -> String {
-        let body: String = self.render(style).iter().flat_map(|i| &i.elements).map(Element::to_svg).collect();
-        format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="{}" stroke-linecap="{}" stroke-linejoin="{}">{}</svg>"#,
-            fmt(style.stroke_width), style.linecap, style.linejoin, body
-        )
-    }
-
-    pub fn layer(&self, id: u32) -> Option<&Layer> {
-        find(&self.layers, id)
-    }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Project {
+    /// Format marker, so older files are recognised.
+    #[serde(default = "format_version")]
+    pub format: u32,
+    pub settings: Settings,
+    pub canvases: Vec<Canvas>,
+    /// In drawing order: later nodes draw on top.
+    pub nodes: Vec<Node>,
+    pub edges: Vec<Edge>,
+    #[serde(default)]
+    pub assets: Vec<Asset>,
+    #[serde(default)]
+    pub hidden: BTreeSet<u32>,
+    next_id: u32,
 }
 
-// ---------- workspace ----------
+fn format_version() -> u32 {
+    2
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Error {
-    NoArtboard(u32),
-    NoLayer(u32),
-    NoPrimitive(String),
+    NoNode(u32),
+    NoEdge(u32),
+    NoCanvas(u32),
+    NoAsset(u32),
+    BadPort,
+    Cycle,
+    OtherCanvas,
     NotAShape(u32),
-    NotABoolean(u32),
-    /// Booleans wrap exactly two distinct top-level layers.
-    NeedTwoTopLevel,
-    /// Only a top-level Boolean can be released (a nested one would leave its parent with three children).
-    NotTopLevel(u32),
+    NotAnOperation(u32),
+    NotEnough,
+    CantUngroup,
 }
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
-            Error::NoArtboard(id) => write!(f, "no artboard {id}"),
-            Error::NoLayer(id) => write!(f, "no layer {id}"),
-            Error::NoPrimitive(id) => write!(f, "no primitive {id}"),
-            Error::NotAShape(id) => write!(f, "layer {id} is not a shape"),
-            Error::NotABoolean(id) => write!(f, "layer {id} is not a boolean"),
-            Error::NeedTwoTopLevel => write!(f, "select two top-level layers"),
-            Error::NotTopLevel(id) => write!(f, "layer {id} is inside another boolean"),
+            Error::NoNode(id) => write!(f, "no node {id}"),
+            Error::NoEdge(id) => write!(f, "no connection {id}"),
+            Error::NoCanvas(id) => write!(f, "no canvas {id}"),
+            Error::NoAsset(id) => write!(f, "no asset {id}"),
+            Error::BadPort => write!(f, "that node can't take this input"),
+            Error::Cycle => write!(f, "that connection would make a loop"),
+            Error::OtherCanvas => write!(f, "nodes can only connect to nodes on the same canvas"),
+            Error::NotAShape(id) => write!(f, "node {id} is not a shape"),
+            Error::NotAnOperation(id) => write!(f, "node {id} is not an operation"),
+            Error::NotEnough => write!(f, "select at least two shapes"),
+            Error::CantUngroup => write!(f, "this group feeds a node with one input; ungroup it there first"),
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Workspace {
-    pub style: Style,
-    pub artboards: Vec<Artboard>,
-    next_id: u32,
+/// A node evaluated into a tree.
+#[derive(Debug, Clone)]
+enum Tree {
+    Leaf { node: u32, parts: Vec<Part> },
+    Op { node: u32, kind: NodeKind, children: Vec<Option<Tree>> },
 }
 
-/// What the UI needs: the layer tree for the panel and the drawable output.
-#[derive(Debug, Serialize)]
-pub struct WorkspaceView {
-    pub style: Style,
-    pub artboards: Vec<ArtboardView>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct ArtboardView {
-    pub id: u32,
-    pub name: String,
-    pub layers: Vec<Layer>,
-    pub render: Vec<RenderItem>,
-}
-
-impl Default for Workspace {
-    fn default() -> Self {
-        let mut w = Self { style: Style::default(), artboards: vec![], next_id: 0 };
-        w.add_artboard();
-        w
+impl Tree {
+    fn node(&self) -> u32 {
+        match self {
+            Tree::Leaf { node, .. } | Tree::Op { node, .. } => *node,
+        }
+    }
+    fn leaves(&self, out: &mut Vec<u32>) {
+        match self {
+            Tree::Leaf { node, .. } => out.push(*node),
+            Tree::Op { children, .. } => children.iter().flatten().for_each(|c| c.leaves(out)),
+        }
     }
 }
 
-impl Workspace {
-    pub fn new() -> Self {
-        Self::default()
+// ---------- views for the UI ----------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LayerView {
+    pub node: u32,
+    pub name: String,
+    /// "rect", "ellipse", "line", "polygon", "path", "instance", "subtract", "union".
+    pub kind: String,
+    /// "base" or "cutter" inside a Subtract.
+    pub role: Option<&'static str>,
+    pub hidden: bool,
+    pub children: Vec<LayerView>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RenderItem {
+    pub shape: u32,
+    pub elements: Vec<Element>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LeafBox {
+    pub node: u32,
+    pub bbox: Bbox,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CanvasView {
+    pub id: u32,
+    pub name: String,
+    pub x: f64,
+    pub y: f64,
+    /// Top-most first, like a layers panel.
+    pub layers: Vec<LayerView>,
+    pub render: Vec<RenderItem>,
+    pub boxes: Vec<LeafBox>,
+    pub svg: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AssetView {
+    pub id: u32,
+    pub name: String,
+    pub w: f64,
+    pub h: f64,
+    pub svg: String,
+    pub uses: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectView {
+    pub settings: Settings,
+    pub nodes: Vec<Node>,
+    pub edges: Vec<Edge>,
+    pub canvases: Vec<CanvasView>,
+    pub assets: Vec<AssetView>,
+    /// Each node's own drawing (its subtree), as SVG markup for thumbnails.
+    pub thumbs: BTreeMap<u32, String>,
+}
+
+impl Default for Project {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl Project {
+    pub fn empty() -> Self {
+        Self {
+            format: format_version(),
+            settings: Settings::default(),
+            canvases: vec![],
+            nodes: vec![],
+            edges: vec![],
+            assets: vec![],
+            hidden: BTreeSet::new(),
+            next_id: 0,
+        }
     }
 
     fn next(&mut self) -> u32 {
@@ -374,183 +769,975 @@ impl Workspace {
         self.next_id
     }
 
-    pub fn view(&self) -> WorkspaceView {
-        WorkspaceView {
-            style: self.style.clone(),
-            artboards: self
-                .artboards
-                .iter()
-                .map(|a| ArtboardView {
-                    id: a.id,
-                    name: a.name.clone(),
-                    layers: a.layers.clone(),
-                    render: a.render(&self.style),
-                })
-                .collect(),
-        }
+    pub fn node(&self, id: u32) -> Result<&Node, Error> {
+        self.nodes.iter().find(|n| n.id == id).ok_or(Error::NoNode(id))
     }
 
-    pub fn add_artboard(&mut self) -> u32 {
+    fn node_mut(&mut self, id: u32) -> Result<&mut Node, Error> {
+        self.nodes.iter_mut().find(|n| n.id == id).ok_or(Error::NoNode(id))
+    }
+
+    fn canvas(&self, id: u32) -> Result<&Canvas, Error> {
+        self.canvases.iter().find(|c| c.id == id).ok_or(Error::NoCanvas(id))
+    }
+
+    fn asset(&self, id: u32) -> Result<&Asset, Error> {
+        self.assets.iter().find(|a| a.id == id).ok_or(Error::NoAsset(id))
+    }
+
+    /// "Rectangle", "Rectangle 2"... unique among `taken`.
+    fn unique(base: &str, taken: impl Iterator<Item = String>) -> String {
+        let taken: Vec<String> = taken.collect();
+        if !taken.iter().any(|t| t == base) {
+            return base.to_string();
+        }
+        (2..).map(|n| format!("{base} {n}")).find(|c| !taken.contains(c)).unwrap()
+    }
+
+    /// Changing the canvas size scales every drawing and canvas position
+    /// with it, so icons keep their proportions.
+    pub fn set_settings(&mut self, s: Settings) {
+        let s = s.clamped();
+        let k = s.size / self.settings.size;
+        if (k - 1.0).abs() > 1e-9 {
+            for n in &mut self.nodes {
+                match &mut n.kind {
+                    NodeKind::Shape { geom } => {
+                        geom.scale(k);
+                        *geom = geom.clone().clean();
+                    }
+                    NodeKind::Instance { left, top, scale, .. } => {
+                        *left *= k;
+                        *top *= k;
+                        *scale *= k;
+                    }
+                    _ => {}
+                }
+            }
+            for n in &mut self.nodes {
+                if let NodeKind::Cloner { dx, dy, cx, cy, .. } = &mut n.kind {
+                    for v in [dx, dy, cx, cy] {
+                        *v = (*v * k * 4.0).round() / 4.0;
+                    }
+                }
+                if let NodeKind::Symmetry { cx, cy, .. } = &mut n.kind {
+                    for v in [cx, cy] {
+                        *v = (*v * k * 4.0).round() / 4.0;
+                    }
+                }
+            }
+            for c in &mut self.canvases {
+                c.x = (c.x * k).round();
+                c.y = (c.y * k).round();
+            }
+        }
+        self.settings = s;
+    }
+
+    // ----- canvases -----
+
+    /// Adds a canvas. Without a position, it goes right of the last one.
+    pub fn add_canvas(&mut self, at: Option<(f64, f64)>, name: Option<&str>) -> u32 {
+        let s = self.settings.size;
+        let (x, y) = at.unwrap_or_else(|| match self.canvases.last() {
+            Some(c) => (c.x + s * (1.0 + CANVAS_GAP), c.y),
+            None => (0.0, 0.0),
+        });
+        let name = match name.map(str::trim).filter(|n| !n.is_empty()) {
+            Some(n) => n.to_string(),
+            None => Self::unique("Icon", self.canvases.iter().map(|c| c.name.clone())),
+        };
         let id = self.next();
-        let name = format!("Icon {}", self.artboards.len() + 1);
-        self.artboards.push(Artboard { id, name, layers: vec![] });
+        self.canvases.push(Canvas { id, name, x: x.round(), y: y.round() });
         id
     }
 
-    pub fn rename_artboard(&mut self, id: u32, name: &str) -> Result<(), Error> {
-        let name = name.trim();
-        let a = self.artboard_mut(id)?;
-        if !name.is_empty() {
-            a.name = name.to_string();
+    pub fn move_canvas(&mut self, id: u32, x: f64, y: f64) -> Result<(), Error> {
+        let c = self.canvases.iter_mut().find(|c| c.id == id).ok_or(Error::NoCanvas(id))?;
+        c.x = x.round();
+        c.y = y.round();
+        Ok(())
+    }
+
+    pub fn rename_canvas(&mut self, id: u32, name: &str) -> Result<(), Error> {
+        let c = self.canvases.iter_mut().find(|c| c.id == id).ok_or(Error::NoCanvas(id))?;
+        if !name.trim().is_empty() {
+            c.name = name.trim().to_string();
         }
         Ok(())
     }
 
-    pub fn artboard(&self, id: u32) -> Result<&Artboard, Error> {
-        self.artboards.iter().find(|a| a.id == id).ok_or(Error::NoArtboard(id))
+    /// Removes a canvas and everything drawn on it.
+    pub fn delete_canvas(&mut self, id: u32) -> Result<(), Error> {
+        self.canvas(id)?;
+        self.canvases.retain(|c| c.id != id);
+        let gone: Vec<u32> = self.nodes.iter().filter(|n| n.canvas == id).map(|n| n.id).collect();
+        self.delete_nodes(&gone);
+        Ok(())
     }
 
-    fn artboard_mut(&mut self, id: u32) -> Result<&mut Artboard, Error> {
-        self.artboards.iter_mut().find(|a| a.id == id).ok_or(Error::NoArtboard(id))
+    /// Copies a canvas with everything on it, placed right of the original.
+    pub fn duplicate_canvas(&mut self, id: u32) -> Result<u32, Error> {
+        let c = self.canvas(id)?.clone();
+        let s = self.settings.size;
+        let name = Self::unique(&format!("{} copy", c.name), self.canvases.iter().map(|c| c.name.clone()));
+        let new = self.add_canvas(Some((c.x + s * (1.0 + CANVAS_GAP), c.y)), Some(&name));
+        let roots: Vec<u32> = self.nodes.iter().filter(|n| n.canvas == id && self.is_root(n.id)).map(|n| n.id).collect();
+        self.copy_nodes(&roots, new, 0.0, 0.0, 0.0)?;
+        Ok(new)
     }
 
-    fn layer_mut(&mut self, artboard: u32, id: u32) -> Result<&mut Layer, Error> {
-        find_mut(&mut self.artboard_mut(artboard)?.layers, id).ok_or(Error::NoLayer(id))
+    // ----- nodes -----
+
+    /// Next free spot in the node editor for a canvas: below its last node.
+    fn graph_slot(&self, canvas: u32) -> (f64, f64) {
+        let ys = self.nodes.iter().filter(|n| n.canvas == canvas && n.kind.is_leaf()).map(|n| n.y);
+        let y = ys.fold(f64::NEG_INFINITY, f64::max);
+        (20.0, if y.is_finite() { y + 96.0 } else { 20.0 })
     }
 
-    fn shape_mut(&mut self, artboard: u32, id: u32) -> Result<&mut Shape, Error> {
-        match &mut self.layer_mut(artboard, id)?.kind {
-            LayerKind::Shape(s) => Ok(s),
+    fn push_node(&mut self, canvas: u32, kind: NodeKind, name: String, at: Option<(f64, f64)>) -> u32 {
+        let (x, y) = at.unwrap_or_else(|| self.graph_slot(canvas));
+        let id = self.next();
+        self.nodes.push(Node { id, canvas, name, x: x.round(), y: y.round(), kind });
+        id
+    }
+
+    fn auto_name(&self, canvas: u32, base: &str) -> String {
+        Self::unique(base, self.nodes.iter().filter(|n| n.canvas == canvas).map(|n| n.name.clone()))
+    }
+
+    /// Adds a drawn shape to a canvas as a new, unconnected node.
+    pub fn add_shape(&mut self, canvas: u32, geom: Geom) -> Result<u32, Error> {
+        self.canvas(canvas)?;
+        let name = self.auto_name(canvas, geom.kind_name());
+        Ok(self.push_node(canvas, NodeKind::Shape { geom: geom.clean() }, name, None))
+    }
+
+    pub fn set_geom(&mut self, id: u32, geom: Geom) -> Result<(), Error> {
+        match &mut self.node_mut(id)?.kind {
+            NodeKind::Shape { geom: g } => {
+                *g = geom.clean();
+                Ok(())
+            }
             _ => Err(Error::NotAShape(id)),
         }
     }
 
-    fn boolean_mut(&mut self, artboard: u32, id: u32) -> Result<&mut Boolean, Error> {
-        match &mut self.layer_mut(artboard, id)?.kind {
-            LayerKind::Boolean(b) => Ok(b),
-            _ => Err(Error::NotABoolean(id)),
+    /// Adds an operation node on a canvas, at a spot in the node editor.
+    pub fn add_op(&mut self, canvas: u32, kind: NodeKind, x: f64, y: f64) -> Result<u32, Error> {
+        self.canvas(canvas)?;
+        if kind.is_leaf() {
+            return Err(Error::NotAnOperation(0));
         }
-    }
-
-    /// Adds a library primitive on top, with its default direction and size. Returns the layer id.
-    pub fn add_shape(&mut self, artboard: u32, primitive: &str) -> Result<u32, Error> {
-        let p = library::get(primitive).ok_or_else(|| Error::NoPrimitive(primitive.into()))?;
-        self.artboard(artboard)?;
-        let id = self.next();
-        let a = self.artboard_mut(artboard)?;
-        let n = 1 + count(&a.layers, &|l| matches!(&l.kind, LayerKind::Shape(s) if s.primitive == p.id));
-        let name = if n == 1 { p.name.to_string() } else { format!("{} {}", p.name, n) };
-        let shape = Shape { primitive: p.id.into(), x: 0.0, y: 0.0, direction: p.default_direction, size: 0 };
-        a.layers.push(Layer { id, name, visible: true, kind: LayerKind::Shape(shape) });
-        Ok(id)
-    }
-
-    /// Moves layers by a delta, snapped to the grid. Every shape under the
-    /// given layers moves once, even if a layer and its parent are both given.
-    pub fn move_layers(&mut self, artboard: u32, ids: &[u32], dx: f64, dy: f64) -> Result<(), Error> {
-        let (dx, dy) = (snap(dx), snap(dy));
-        let mut leaves = BTreeSet::new();
-        for &id in ids {
-            self.artboard(artboard)?.layer(id).ok_or(Error::NoLayer(id))?.leaves(&mut leaves);
-        }
-        for id in leaves {
-            let s = self.shape_mut(artboard, id)?;
-            s.x = snap(s.x + dx);
-            s.y = snap(s.y + dy);
-        }
-        Ok(())
-    }
-
-    /// Sets the direction octant; unsupported directions fall back to the default.
-    pub fn set_direction(&mut self, artboard: u32, id: u32, direction: u8) -> Result<(), Error> {
-        let s = self.shape_mut(artboard, id)?;
-        s.direction = library::get(&s.primitive).unwrap().clamp_direction(direction);
-        Ok(())
-    }
-
-    /// Sets the size step (2-unit steps, at most 4 below the default).
-    pub fn set_size(&mut self, artboard: u32, id: u32, size: i32) -> Result<(), Error> {
-        let s = self.shape_mut(artboard, id)?;
-        s.size = library::get(&s.primitive).unwrap().clamp_size(size);
-        Ok(())
-    }
-
-    pub fn set_visible(&mut self, artboard: u32, id: u32, visible: bool) -> Result<(), Error> {
-        self.layer_mut(artboard, id)?.visible = visible;
-        Ok(())
-    }
-
-    pub fn rename(&mut self, artboard: u32, id: u32, name: &str) -> Result<(), Error> {
-        let name = name.trim();
-        if !name.is_empty() {
-            self.layer_mut(artboard, id)?.name = name.to_string();
-        }
-        Ok(())
-    }
-
-    /// Wraps two top-level layers into a Subtract Boolean, keeping their
-    /// stacking: the upper one cuts the lower one. Returns the Boolean's id.
-    pub fn make_boolean(&mut self, artboard: u32, a: u32, b: u32) -> Result<u32, Error> {
-        let id = self.next();
-        let ab = self.artboard_mut(artboard)?;
-        let ia = ab.layers.iter().position(|l| l.id == a);
-        let ib = ab.layers.iter().position(|l| l.id == b);
-        let (Some(ia), Some(ib)) = (ia, ib) else { return Err(Error::NeedTwoTopLevel) };
-        if ia == ib {
-            return Err(Error::NeedTwoTopLevel);
-        }
-        let (lo, hi) = (ia.min(ib), ia.max(ib));
-        let upper = ab.layers.remove(hi);
-        let lower = ab.layers.remove(lo);
-        let boolean = Layer {
-            id,
-            name: "Subtract".into(),
-            visible: true,
-            kind: LayerKind::Boolean(Boolean { op: BoolOp::Subtract, gap: DEFAULT_GAP, children: vec![lower, upper] }),
+        let base = match kind {
+            NodeKind::Cloner { .. } => "Cloner",
+            NodeKind::Isometric { .. } => "Isometric",
+            NodeKind::Group { .. } => "Group",
+            NodeKind::Symmetry { .. } => "Symmetry",
+            _ => "Boolean",
         };
-        ab.layers.insert(lo, boolean);
+        let kind = kind.clamped();
+        let name = self.auto_name(canvas, base);
+        Ok(self.push_node(canvas, kind, name, Some((x, y))))
+    }
+
+    pub fn move_node(&mut self, id: u32, x: f64, y: f64) -> Result<(), Error> {
+        let n = self.node_mut(id)?;
+        n.x = x.round();
+        n.y = y.round();
+        Ok(())
+    }
+
+    pub fn rename_node(&mut self, id: u32, name: &str) -> Result<(), Error> {
+        let name = name.trim();
+        let n = self.node_mut(id)?;
+        if !name.is_empty() {
+            n.name = name.to_string();
+        }
+        Ok(())
+    }
+
+    pub fn set_gap(&mut self, id: u32, gap: f64) -> Result<(), Error> {
+        match &mut self.node_mut(id)?.kind {
+            NodeKind::Boolean { gap: g, .. } => {
+                *g = ((gap * 4.0).round() / 4.0).clamp(0.0, 8.0);
+                Ok(())
+            }
+            _ => Err(Error::NotAnOperation(id)),
+        }
+    }
+
+    /// Replaces an operation's settings (same kind of node only).
+    pub fn set_kind(&mut self, id: u32, kind: NodeKind) -> Result<(), Error> {
+        let n = self.node_mut(id)?;
+        if std::mem::discriminant(&n.kind) != std::mem::discriminant(&kind) || n.kind.is_leaf() {
+            return Err(Error::NotAnOperation(id));
+        }
+        n.kind = kind.clamped();
+        Ok(())
+    }
+
+    pub fn delete_nodes(&mut self, ids: &[u32]) {
+        self.nodes.retain(|n| !ids.contains(&n.id));
+        self.edges.retain(|e| !ids.contains(&e.from) && !ids.contains(&e.to));
+        for id in ids {
+            self.hidden.remove(id);
+        }
+        self.compact_groups();
+    }
+
+    /// Group inputs stay numbered 0, 1, 2… in order, with no holes.
+    fn compact_groups(&mut self) {
+        let groups: Vec<u32> = self.nodes.iter().filter(|n| n.kind.is_group()).map(|n| n.id).collect();
+        for g in groups {
+            let mut es: Vec<&mut Edge> = self.edges.iter_mut().filter(|e| e.to == g).collect();
+            es.sort_by_key(|e| e.port);
+            for (i, e) in es.into_iter().enumerate() {
+                e.port = i as u32;
+            }
+        }
+    }
+
+    /// The inputs of a node, in port order.
+    pub fn inputs_of(&self, id: u32) -> Vec<u32> {
+        let mut es: Vec<&Edge> = self.edges.iter().filter(|e| e.to == id).collect();
+        es.sort_by_key(|e| e.port);
+        es.into_iter().map(|e| e.from).collect()
+    }
+
+    /// Replaces a group's inputs with `kids`, in order.
+    fn set_inputs(&mut self, group: u32, kids: &[u32]) {
+        self.edges.retain(|e| e.to != group);
+        for (i, k) in kids.iter().enumerate() {
+            let id = self.next();
+            self.edges.push(Edge { id, from: *k, to: group, port: i as u32 });
+        }
+    }
+
+    /// Moves `ids` in the drawing order to sit where `at` is, keeping their order.
+    fn place_in_order(&mut self, ids: &[u32], at: u32) {
+        let moved: Vec<Node> = ids.iter().filter_map(|id| self.nodes.iter().position(|n| n.id == *id).map(|i| self.nodes.remove(i))).collect();
+        let i = self.nodes.iter().position(|n| n.id == at).map(|i| i + 1).unwrap_or(self.nodes.len());
+        for (k, n) in moved.into_iter().enumerate() {
+            self.nodes.insert(i + k, n);
+        }
+    }
+
+    /// The thing a click picks for `id`: walks up until it reaches a node
+    /// that feeds a group, or a root.
+    fn unit_of(&self, id: u32) -> u32 {
+        match self.edges.iter().find(|e| e.from == id) {
+            Some(e) if self.node(e.to).is_ok_and(|n| n.kind.is_group()) => id,
+            Some(e) => self.unit_of(e.to),
+            None => id,
+        }
+    }
+
+    /// Groups nodes (Figma's ⌘G). Members inside one group become a group
+    /// inside it; anything else groups the layers that draw it. Returns the group.
+    pub fn group(&mut self, ids: &[u32]) -> Result<u32, Error> {
+        let mut units: Vec<u32> = vec![];
+        for &id in ids {
+            self.node(id)?;
+            let u = self.unit_of(id);
+            if !units.contains(&u) {
+                units.push(u);
+            }
+        }
+        if units.is_empty() {
+            return Err(Error::NotEnough);
+        }
+        let parent_of = |p: &Self, u: u32| p.edges.iter().find(|e| e.from == u).map(|e| e.to);
+        let parent = parent_of(self, units[0]);
+        let inner = parent.is_some() && units.iter().all(|u| parent_of(self, *u) == parent);
+        if !inner {
+            let mut roots = vec![];
+            for &id in ids {
+                let r = self.root_of(id);
+                if !roots.contains(&r) {
+                    roots.push(r);
+                }
+            }
+            units = roots;
+        }
+        let canvas = self.node(units[0])?.canvas;
+        if units.iter().any(|u| self.node(*u).map(|n| n.canvas) != Ok(canvas)) {
+            return Err(Error::OtherCanvas);
+        }
+        let x = units.iter().map(|u| self.node(*u).map(|n| n.x).unwrap_or(0.0)).fold(f64::NEG_INFINITY, f64::max) + 230.0;
+        let y = units.iter().map(|u| self.node(*u).map(|n| n.y).unwrap_or(0.0)).sum::<f64>() / units.len() as f64;
+        let g = self.add_op(canvas, NodeKind::Group { open: false }, x, y)?;
+        if let (true, Some(p)) = (inner, parent) {
+            let siblings = self.inputs_of(p);
+            units.sort_by_key(|u| siblings.iter().position(|s| s == u));
+            let first = siblings.iter().position(|s| units.contains(s)).unwrap_or(0);
+            let mut rest: Vec<u32> = siblings.into_iter().filter(|s| !units.contains(s)).collect();
+            rest.insert(first.min(rest.len()), g);
+            self.set_inputs(g, &units);
+            self.set_inputs(p, &rest);
+            let top = *units.last().unwrap();
+            self.place_in_order(&[g], top);
+        } else {
+            units.sort_by_key(|u| self.nodes.iter().position(|n| n.id == *u));
+            self.set_inputs(g, &units);
+            let top = *units.last().unwrap();
+            self.place_in_order(&[g], top);
+        }
+        Ok(g)
+    }
+
+    /// Takes a group apart (⇧⌘G). Its members take its place. Returns them.
+    pub fn ungroup(&mut self, id: u32) -> Result<Vec<u32>, Error> {
+        if !self.node(id)?.kind.is_group() {
+            return Err(Error::NotAnOperation(id));
+        }
+        let kids = self.inputs_of(id);
+        match self.edges.iter().find(|e| e.from == id).cloned() {
+            Some(e) if self.node(e.to)?.kind.is_group() => {
+                let mut sib = self.inputs_of(e.to);
+                let i = sib.iter().position(|s| *s == id).unwrap_or(sib.len());
+                sib.splice(i..=i.min(sib.len() - 1), kids.iter().copied());
+                self.edges.retain(|x| x.to != id);
+                self.set_inputs(e.to, &sib);
+            }
+            Some(e) => {
+                if kids.len() != 1 {
+                    return Err(Error::CantUngroup);
+                }
+                self.edges.retain(|x| x.to != id && x.from != id);
+                let nid = self.next();
+                self.edges.push(Edge { id: nid, from: kids[0], to: e.to, port: e.port });
+            }
+            None => {
+                self.edges.retain(|x| x.to != id);
+                self.place_in_order(&kids, id);
+            }
+        }
+        self.delete_nodes(&[id]);
+        Ok(kids)
+    }
+
+    /// Does `node` depend on `target` (or is it `target`)?
+    fn depends_on(&self, node: u32, target: u32) -> bool {
+        node == target || self.edges.iter().any(|e| e.to == node && self.depends_on(e.from, target))
+    }
+
+    /// A node is drawn on its canvas when it doesn't feed another node.
+    pub fn is_root(&self, id: u32) -> bool {
+        !self.edges.iter().any(|e| e.from == id)
+    }
+
+    /// The top-most node that draws `id`.
+    fn root_of(&self, id: u32) -> u32 {
+        match self.edges.iter().find(|e| e.from == id) {
+            Some(e) => self.root_of(e.to),
+            None => id,
+        }
+    }
+
+    /// Connects `from`'s output to input `port` of `to`, replacing what was
+    /// there. Returns the connection id.
+    pub fn connect(&mut self, from: u32, to: u32, port: u32) -> Result<u32, Error> {
+        let (a, b) = (self.node(from)?, self.node(to)?);
+        if a.canvas != b.canvas {
+            return Err(Error::OtherCanvas);
+        }
+        if from == to || port >= b.kind.inputs() {
+            return Err(Error::BadPort);
+        }
+        if self.depends_on(from, to) {
+            return Err(Error::Cycle);
+        }
+        let group = b.kind.is_group();
+        if group {
+            // A group takes it at that slot (after the last one at most);
+            // a node already in the group just moves there.
+            let mut kids = self.inputs_of(to);
+            kids.retain(|k| *k != from);
+            kids.insert((port as usize).min(kids.len()), from);
+            self.edges.retain(|e| !(e.from == from && e.to == to));
+            self.set_inputs(to, &kids);
+            return Ok(self.edges.iter().find(|e| e.from == from && e.to == to).map(|e| e.id).unwrap_or(0));
+        }
+        self.edges.retain(|e| !(e.to == to && e.port == port));
+        let id = self.next();
+        self.edges.push(Edge { id, from, to, port });
         Ok(id)
     }
 
-    /// Replaces a Boolean with its two children, unchanged.
-    pub fn release_boolean(&mut self, artboard: u32, id: u32) -> Result<(), Error> {
-        self.boolean_mut(artboard, id)?;
-        let layers = &mut self.artboard_mut(artboard)?.layers;
-        let i = layers.iter().position(|l| l.id == id).ok_or(Error::NotTopLevel(id))?;
-        let kids = std::mem::take(layers[i].children_mut().unwrap());
-        layers.splice(i..=i, kids);
+    pub fn disconnect(&mut self, edge: u32) -> Result<Edge, Error> {
+        let i = self.edges.iter().position(|e| e.id == edge).ok_or(Error::NoEdge(edge))?;
+        let e = self.edges.remove(i);
+        self.compact_groups();
+        Ok(e)
+    }
+
+    /// Combines nodes the way Figma's boolean buttons do. Each id stands for
+    /// the group that draws it. Subtract: the bottom one is the base and the
+    /// rest (joined by Unions) cut it. Returns the new top node.
+    pub fn combine(&mut self, ids: &[u32], subtract: bool) -> Result<u32, Error> {
+        let mut roots: Vec<u32> = vec![];
+        for &id in ids {
+            let r = self.root_of(self.node(id)?.id);
+            if !roots.contains(&r) {
+                roots.push(r);
+            }
+        }
+        if roots.len() < 2 {
+            return Err(Error::NotEnough);
+        }
+        let canvas = self.node(roots[0])?.canvas;
+        if roots.iter().any(|r| self.node(*r).map(|n| n.canvas) != Ok(canvas)) {
+            return Err(Error::OtherCanvas);
+        }
+        // Drawing order: bottom first.
+        roots.sort_by_key(|r| self.nodes.iter().position(|n| n.id == *r));
+        let pos = |p: &Self, id: u32| p.node(id).map(|n| (n.x, n.y)).unwrap_or((0.0, 0.0));
+        let right = |p: &Self, ids: &[u32]| {
+            let x = ids.iter().map(|i| pos(p, *i).0).fold(f64::NEG_INFINITY, f64::max) + 230.0;
+            let y = ids.iter().map(|i| pos(p, *i).1).sum::<f64>() / ids.len() as f64;
+            (x, y)
+        };
+        let union_all = |p: &mut Self, ids: &[u32]| -> Result<u32, Error> {
+            let mut acc = ids[0];
+            for &next in &ids[1..] {
+                let (x, y) = right(p, &[acc, next]);
+                let u = p.add_op(canvas, NodeKind::union(), x, y)?;
+                p.connect(acc, u, 0)?;
+                p.connect(next, u, 1)?;
+                acc = u;
+            }
+            Ok(acc)
+        };
+        if !subtract {
+            return union_all(self, &roots);
+        }
+        let cutter = union_all(self, &roots[1..])?;
+        let (x, y) = right(self, &[roots[0], cutter]);
+        let s = self.add_op(canvas, NodeKind::subtract(), x, y)?;
+        self.connect(roots[0], s, 0)?;
+        self.connect(cutter, s, 1)?;
+        Ok(s)
+    }
+
+    /// Every node under `ids` (themselves included), in drawing order.
+    fn subtree(&self, ids: &[u32]) -> Vec<u32> {
+        let mut set = BTreeSet::new();
+        fn walk(p: &Project, id: u32, set: &mut BTreeSet<u32>) {
+            if set.insert(id) {
+                for e in p.edges.iter().filter(|e| e.to == id) {
+                    walk(p, e.from, set);
+                }
+            }
+        }
+        ids.iter().for_each(|id| walk(self, *id, &mut set));
+        self.nodes.iter().filter(|n| set.contains(&n.id)).map(|n| n.id).collect()
+    }
+
+    /// Copies nodes with everything feeding them onto `canvas`, offset by
+    /// (dx, dy) on the canvas and `gy` in the node editor. Returns the copies
+    /// of `ids`, in order.
+    pub fn copy_nodes(&mut self, ids: &[u32], canvas: u32, dx: f64, dy: f64, gy: f64) -> Result<Vec<u32>, Error> {
+        self.canvas(canvas)?;
+        let all = self.subtree(ids);
+        let mut map: BTreeMap<u32, u32> = BTreeMap::new();
+        for id in &all {
+            let mut n = self.node(*id)?.clone();
+            match &mut n.kind {
+                NodeKind::Shape { geom } => geom.translate(dx, dy),
+                NodeKind::Instance { left, top, .. } => {
+                    *left += dx;
+                    *top += dy;
+                }
+                NodeKind::Cloner { cx, cy, .. } | NodeKind::Symmetry { cx, cy, .. } => {
+                    *cx += dx;
+                    *cy += dy;
+                }
+                _ => {}
+            }
+            let new = self.next();
+            map.insert(*id, new);
+            if n.canvas != canvas {
+                n.name = self.auto_name(canvas, &n.name);
+            }
+            let hidden = self.hidden.contains(id);
+            self.nodes.push(Node { id: new, canvas, y: n.y + gy, ..n });
+            if hidden {
+                self.hidden.insert(new);
+            }
+        }
+        let edges: Vec<Edge> = self.edges.iter().filter(|e| map.contains_key(&e.from) && map.contains_key(&e.to)).cloned().collect();
+        for e in edges {
+            let id = self.next();
+            self.edges.push(Edge { id, from: map[&e.from], to: map[&e.to], port: e.port });
+        }
+        Ok(ids.iter().filter_map(|i| map.get(i).copied()).collect())
+    }
+
+    // ----- moving and sizing on the canvas -----
+
+    fn leaves_under(&self, ids: &[u32]) -> Vec<u32> {
+        self.subtree(ids).into_iter().filter(|i| self.node(*i).is_ok_and(|n| n.kind.is_leaf())).collect()
+    }
+
+    /// Moves shapes (or everything under an operation) by (dx, dy) canvas px.
+    pub fn move_shapes(&mut self, ids: &[u32], dx: f64, dy: f64) -> Result<(), Error> {
+        // Radial cloners turn around a point that moves with their shapes.
+        let half = self.settings.size / 2.0;
+        for id in self.subtree(ids) {
+            match &mut self.node_mut(id)?.kind {
+                NodeKind::Cloner { cx, cy, .. } => {
+                    *cx += dx;
+                    *cy += dy;
+                }
+                // Moving a whole mirrored shape moves its mirror line along.
+                NodeKind::Symmetry { around, cx, cy, .. } if around != "shape" => {
+                    if around == "canvas" {
+                        (*cx, *cy) = (half, half);
+                        *around = "point".into();
+                    }
+                    *cx += dx;
+                    *cy += dy;
+                }
+                _ => {}
+            }
+        }
+        for id in self.leaves_under(ids) {
+            match &mut self.node_mut(id)?.kind {
+                NodeKind::Shape { geom } => {
+                    geom.translate(dx, dy);
+                    *geom = geom.clone().clean();
+                }
+                NodeKind::Instance { left, top, .. } => {
+                    *left += dx;
+                    *top += dy;
+                }
+                _ => {}
+            }
+        }
         Ok(())
     }
 
-    /// Swaps which child cuts which.
-    pub fn swap_boolean(&mut self, artboard: u32, id: u32) -> Result<(), Error> {
-        self.boolean_mut(artboard, id)?.children.reverse();
+    /// Fits one shape to a box (canvas px). Instances keep their aspect.
+    pub fn set_box(&mut self, id: u32, x: f64, y: f64, w: f64, h: f64) -> Result<(), Error> {
+        let assets = self.assets.clone();
+        match &mut self.node_mut(id)?.kind {
+            NodeKind::Shape { geom } => {
+                let line = matches!(geom, Geom::Line { .. });
+                let floor = |v: f64| if line { v } else { v.max(MIN_SIDE) };
+                geom.fit(Bbox { x, y, w: floor(w), h: floor(h) });
+                *geom = geom.clone().clean();
+            }
+            NodeKind::Instance { asset, left: ix, top: iy, scale } => {
+                let a = assets.iter().find(|a| a.id == *asset).ok_or(Error::NoAsset(*asset))?;
+                let s = if a.w >= a.h && a.w > 0.0 { w / a.w } else if a.h > 0.0 { h / a.h } else { 1.0 };
+                *scale = s.max(MIN_SIDE / a.w.max(a.h).max(1e-9));
+                *ix = x;
+                *iy = y;
+            }
+            _ => return Err(Error::NotAShape(id)),
+        }
         Ok(())
     }
 
-    pub fn set_boolean(&mut self, artboard: u32, id: u32, op: BoolOp, gap: f64) -> Result<(), Error> {
-        let b = self.boolean_mut(artboard, id)?;
-        b.op = op;
-        b.gap = (gap * 2.0).round().clamp(0.0, 8.0) / 2.0;
+    pub fn set_hidden(&mut self, node: u32, hidden: bool) {
+        if hidden {
+            self.hidden.insert(node);
+        } else {
+            self.hidden.remove(&node);
+        }
+    }
+
+    /// Moves nodes up or down the drawing order (+1 = toward the top).
+    pub fn reorder(&mut self, id: u32, to_top: bool) -> Result<(), Error> {
+        let i = self.nodes.iter().position(|n| n.id == id).ok_or(Error::NoNode(id))?;
+        let n = self.nodes.remove(i);
+        if to_top { self.nodes.push(n) } else { self.nodes.insert(0, n) }
         Ok(())
     }
 
-    pub fn delete_layer(&mut self, artboard: u32, id: u32) -> Result<(), Error> {
-        remove(&mut self.artboard_mut(artboard)?.layers, id).map(|_| ()).ok_or(Error::NoLayer(id))
+    // ----- assets -----
+
+    /// Saves what a node draws (a shape, or a whole boolean) as an asset.
+    pub fn save_asset(&mut self, node: u32, name: Option<&str>) -> Result<u32, Error> {
+        let n = self.node(node)?.clone();
+        let tree = self.eval(node, 0).ok_or(Error::NoNode(node))?;
+        let pieces = self.resolve(&tree, false);
+        let mut b = Bbox::empty();
+        let mut paths = vec![];
+        for p in &pieces {
+            b.union(p.path.bbox());
+        }
+        for p in &pieces {
+            let mut path = p.path.clone();
+            path.segs = path.segs.iter().map(|s| s.transform(|q| pt(q.x - b.x, q.y - b.y), 1.0, 0)).collect();
+            paths.push(path.to_d());
+        }
+        if b.is_empty() {
+            return Err(Error::NotAShape(node));
+        }
+        let name = Self::unique(name.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&n.name), self.assets.iter().map(|a| a.name.clone()));
+        let id = self.next();
+        self.assets.push(Asset { id, name, w: (b.w * 1000.0).round() / 1000.0, h: (b.h * 1000.0).round() / 1000.0, paths });
+        Ok(id)
     }
 
-    pub fn export_svg(&self, artboard: u32) -> Result<String, Error> {
-        Ok(self.artboard(artboard)?.to_svg(&self.style))
+    pub fn rename_asset(&mut self, id: u32, name: &str) -> Result<(), Error> {
+        let a = self.assets.iter_mut().find(|a| a.id == id).ok_or(Error::NoAsset(id))?;
+        if !name.trim().is_empty() {
+            a.name = name.trim().to_string();
+        }
+        Ok(())
     }
-}
 
-fn count(layers: &[Layer], pred: &dyn Fn(&Layer) -> bool) -> usize {
-    layers.iter().map(|l| pred(l) as usize + count(l.children(), pred)).sum()
-}
+    /// Removes an asset and every placed copy of it.
+    pub fn delete_asset(&mut self, id: u32) -> Result<(), Error> {
+        self.asset(id)?;
+        self.assets.retain(|a| a.id != id);
+        let gone: Vec<u32> = self.nodes.iter().filter(|n| matches!(n.kind, NodeKind::Instance { asset, .. } if asset == id)).map(|n| n.id).collect();
+        self.delete_nodes(&gone);
+        Ok(())
+    }
 
-/// Rounds a value in icon units to the nearest grid step.
-pub fn snap(v: f64) -> f64 {
-    (v / GRID_STEP).round() * GRID_STEP
+    /// Places an asset on a canvas with its center at (cx, cy), at natural size.
+    pub fn place_asset(&mut self, asset: u32, canvas: u32, cx: f64, cy: f64) -> Result<u32, Error> {
+        self.canvas(canvas)?;
+        let a = self.asset(asset)?.clone();
+        let name = self.auto_name(canvas, &a.name);
+        let (x, y) = (((cx - a.w / 2.0) * 4.0).round() / 4.0, ((cy - a.h / 2.0) * 4.0).round() / 4.0);
+        Ok(self.push_node(canvas, NodeKind::Instance { asset, left: x, top: y, scale: 1.0 }, name, None))
+    }
+
+    // ----- evaluation -----
+
+    fn leaf_parts(&self, n: &Node) -> Vec<Part> {
+        match &n.kind {
+            NodeKind::Shape { geom } => geom.parts(self.settings.radius),
+            NodeKind::Instance { asset, left, top, scale } => {
+                let Ok(a) = self.asset(*asset) else { return vec![] };
+                let (x, y, k) = (*left, *top, *scale);
+                a.paths
+                    .iter()
+                    .flat_map(|d| parse_d(d))
+                    .map(|p| Part::Path(Path { segs: p.segs.iter().map(|s| s.transform(|q| pt(x + q.x * k, y + q.y * k), k, 0)).collect(), closed: p.closed }))
+                    .collect()
+            }
+            _ => vec![],
+        }
+    }
+
+    fn eval(&self, id: u32, depth: u32) -> Option<Tree> {
+        if depth > 64 {
+            return None;
+        }
+        let n = self.node(id).ok()?;
+        if n.kind.is_leaf() {
+            return Some(Tree::Leaf { node: id, parts: self.leaf_parts(n) });
+        }
+        if n.kind.is_group() {
+            let children = self.inputs_of(id).into_iter().map(|k| self.eval(k, depth + 1)).collect();
+            return Some(Tree::Op { node: id, kind: n.kind.clone(), children });
+        }
+        let children = (0..n.kind.inputs())
+            .map(|port| {
+                let e = self.edges.iter().find(|e| e.to == id && e.port == port)?;
+                self.eval(e.from, depth + 1)
+            })
+            .collect();
+        Some(Tree::Op { node: id, kind: n.kind.clone(), children })
+    }
+
+    fn resolve(&self, t: &Tree, skip_hidden: bool) -> Vec<Piece> {
+        if skip_hidden && self.hidden.contains(&t.node()) {
+            return vec![];
+        }
+        match t {
+            Tree::Leaf { node, parts } => {
+                let mut pieces: Vec<Piece> = parts.iter().flat_map(|p| p.pieces(*node)).collect();
+                // Polygons and straight closed paths know their sharp corners too.
+                if let (1, Ok(NodeKind::Shape { geom })) = (pieces.len(), self.node(*node).map(|n| &n.kind)) {
+                    if pieces[0].corners.is_none() && pieces[0].path.closed {
+                        pieces[0].corners = geom.sharp_corners();
+                    }
+                }
+                pieces
+            }
+            Tree::Op { kind: NodeKind::Group { .. }, children, .. } => {
+                children.iter().flatten().flat_map(|c| self.resolve(c, skip_hidden)).collect()
+            }
+            Tree::Op { kind, children, .. } => {
+                let mut parts = children.iter().map(|c| c.as_ref().map(|c| self.resolve(c, skip_hidden)).unwrap_or_default());
+                let lower = parts.next().unwrap_or_default();
+                let upper = parts.next().unwrap_or_default();
+                match kind {
+                    NodeKind::Boolean { op, outline: true, .. } if op == "union" => {
+                        let all: Vec<Piece> = lower.into_iter().chain(upper).collect();
+                        let (areas, lines): (Vec<Piece>, Vec<Piece>) = all.into_iter().partition(|p| p.path.closed);
+                        let shape = areas.first().map(|p| p.shape).unwrap_or(0);
+                        let rings: Vec<Vec<Pt>> = areas.iter().map(|p| p.corners.clone().unwrap_or_else(|| p.path.polygon())).collect();
+                        let mut out: Vec<Piece> = geom::union_outline(&rings)
+                            .into_iter()
+                            .map(|ring| Piece { shape, path: Path::rounded_polygon(&ring, self.settings.radius), clean: None, corners: Some(ring) })
+                            .collect();
+                        // Open strokes have no area: they stay as drawn.
+                        out.extend(lines);
+                        out
+                    }
+                    NodeKind::Boolean { op, gap, linked, sides, stubs, stub, hollow, .. } if op == "subtract" => {
+                        let cutters: Vec<Seg> = upper.iter().flat_map(|p| p.path.segs.iter().copied()).collect();
+                        let stroke = self.settings.stroke;
+                        // A side with no gap joins: nothing is cut there.
+                        let side = |g: f64| if g <= 0.0 { 0.0 } else { stroke + g };
+                        let sides = if *linked { [side(*gap); 4] } else { sides.map(side) };
+                        let regions: Vec<Vec<Pt>> =
+                            if *hollow { upper.iter().filter(|p| p.path.closed).map(|p| p.path.polygon()).collect() } else { vec![] };
+                        let cut = Cut { sides, regions: &regions, stub: (*stubs && *stub > 0.0).then_some((*stub, stroke + STUB_GAP)) };
+                        let mut out: Vec<Piece> = lower
+                            .into_iter()
+                            .flat_map(|p| match knockout_with(&p.path, &cutters, &cut) {
+                                None => vec![p],
+                                Some(parts) => parts.into_iter().map(|path| Piece { shape: p.shape, path, clean: None, corners: None }).collect(),
+                            })
+                            .collect();
+                        out.extend(upper);
+                        out
+                    }
+                    NodeKind::Symmetry { mode, around, cx, cy } => {
+                        let (x0, y0) = match around.as_str() {
+                            "shape" => {
+                                let mut b = Bbox::empty();
+                                lower.iter().for_each(|p| b.union(p.path.bbox()));
+                                if b.is_empty() {
+                                    return lower;
+                                }
+                                (b.x + b.w / 2.0, b.y + b.h / 2.0)
+                            }
+                            "point" => (*cx, *cy),
+                            _ => (self.settings.size / 2.0, self.settings.size / 2.0),
+                        };
+                        let maps: Vec<Affine> = match mode.as_str() {
+                            "top-bottom" => vec![Affine::mirror(None, Some(y0))],
+                            "both" => vec![Affine::mirror(Some(x0), None), Affine::mirror(None, Some(y0)), Affine::mirror(Some(x0), Some(y0))],
+                            _ => vec![Affine::mirror(Some(x0), None)],
+                        };
+                        let mirrored: Vec<Piece> = maps.iter().flat_map(|m| lower.iter().map(move |p| p.mapped(m))).collect();
+                        lower.into_iter().chain(mirrored).collect()
+                    }
+                    NodeKind::Isometric { face, angle } => {
+                        let mut b = Bbox::empty();
+                        lower.iter().for_each(|p| b.union(p.path.bbox()));
+                        if b.is_empty() {
+                            return lower;
+                        }
+                        // Every cube edge projects to the same length `s`: the
+                        // receding edges run at ±angle, the upright ones straight down.
+                        // Side faces are placed so that, from the same square as
+                        // the top face, the three faces close into a cube.
+                        let th = angle.to_radians();
+                        let (a, t) = (0.5, th.tan());
+                        let s = a / th.cos();
+                        let (w, h) = (b.w, b.h);
+                        let mut m = match face.as_str() {
+                            "left" => Affine::linear_about(b.center(), a, t * a, 0.0, s),
+                            "right" => Affine::linear_about(b.center(), a, -t * a, 0.0, s),
+                            _ => Affine::linear_about(b.center(), a, t * a, -a, t * a),
+                        };
+                        match face.as_str() {
+                            "left" => {
+                                m.e += -a * w / 2.0;
+                                m.f += t * a * w / 2.0 + s * h / 2.0;
+                            }
+                            "right" => {
+                                m.e += a * w / 2.0;
+                                m.f += t * a * w / 2.0 + s * h / 2.0;
+                            }
+                            _ => {}
+                        }
+                        lower.iter().map(|p| p.mapped(&m)).collect()
+                    }
+                    NodeKind::Cloner { occlude, gap, reverse, .. } => {
+                        // Back to front.
+                        let mut copies: Vec<Vec<Piece>> = kind.clone_maps().iter().map(|m| lower.iter().map(|p| p.mapped(m)).collect()).collect();
+                        if *reverse {
+                            copies.reverse();
+                        }
+                        if !occlude {
+                            return copies.into_iter().flatten().collect();
+                        }
+                        // Each copy is hidden by every copy in front of it.
+                        let clearance = self.settings.stroke + gap;
+                        let mut out = vec![];
+                        for (i, copy) in copies.iter().enumerate() {
+                            let front = &copies[i + 1..];
+                            let cutters: Vec<Seg> = front.iter().flatten().flat_map(|p| p.path.segs.iter().copied()).collect();
+                            let regions: Vec<Vec<Pt>> = front.iter().flatten().filter(|p| p.path.closed).map(|p| p.path.polygon()).collect();
+                            for p in copy {
+                                match knockout(&p.path, &cutters, clearance, &regions) {
+                                    None => out.push(p.clone()),
+                                    Some(parts) => out.extend(parts.into_iter().map(|path| Piece { shape: p.shape, path, clean: None, corners: None })),
+                                }
+                            }
+                        }
+                        out
+                    }
+                    _ => lower.into_iter().chain(upper).collect(),
+                }
+            }
+        }
+    }
+
+    fn layer_view(&self, t: &Tree, role: Option<&'static str>) -> LayerView {
+        let n = self.node(t.node()).unwrap();
+        let hidden = self.hidden.contains(&n.id);
+        let kind = match &n.kind {
+            NodeKind::Shape { geom } => match geom {
+                Geom::Rect { .. } => "rect",
+                Geom::Ellipse { .. } => "ellipse",
+                Geom::Line { .. } => "line",
+                Geom::Polygon { .. } => "polygon",
+                Geom::Path { .. } => "path",
+            },
+            NodeKind::Instance { .. } => "instance",
+            NodeKind::Boolean { op, .. } if op == "union" => "union",
+            NodeKind::Boolean { .. } => "subtract",
+            NodeKind::Cloner { .. } => "cloner",
+            NodeKind::Isometric { .. } => "isometric",
+            NodeKind::Group { .. } => "group",
+            NodeKind::Symmetry { .. } => "symmetry",
+        };
+        let children = match t {
+            Tree::Leaf { .. } => vec![],
+            Tree::Op { kind: k, children, .. } => {
+                let roles: [Option<&'static str>; 2] =
+                    if k.is_subtract() { [Some("base"), Some("cutter")] } else { [None, None] };
+                // Top-most first: the second input draws over the first.
+                let mut v: Vec<LayerView> =
+                    children.iter().enumerate().filter_map(|(i, c)| c.as_ref().map(|c| self.layer_view(c, roles[i.min(1)]))).collect();
+                v.reverse();
+                v
+            }
+        };
+        LayerView { node: n.id, name: n.name.clone(), kind: kind.into(), role, hidden, children }
+    }
+
+    fn svg_of(&self, elements: &[Element]) -> String {
+        let s = &self.settings;
+        let body: String = elements.iter().map(Element::to_svg).collect();
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{0}" height="{0}" viewBox="0 0 {0} {0}" fill="none" stroke="{1}" stroke-width="{2}" stroke-linecap="{3}" stroke-linejoin="{4}">{5}</svg>"#,
+            fmt(s.size), s.color, fmt(s.stroke), s.linecap, s.linejoin, body
+        )
+    }
+
+    fn roots_on(&self, canvas: u32) -> Vec<u32> {
+        self.nodes.iter().filter(|n| n.canvas == canvas && self.is_root(n.id)).map(|n| n.id).collect()
+    }
+
+    pub fn canvas_view(&self, c: &Canvas) -> CanvasView {
+        let mut render: Vec<RenderItem> = vec![];
+        let mut boxes: Vec<LeafBox> = vec![];
+        let mut layers = vec![];
+        for root in self.roots_on(c.id) {
+            let Some(t) = self.eval(root, 0) else { continue };
+            for piece in self.resolve(&t, true) {
+                match render.last_mut() {
+                    Some(item) if item.shape == piece.shape => item.elements.push(piece.element()),
+                    _ => render.push(RenderItem { shape: piece.shape, elements: vec![piece.element()] }),
+                }
+            }
+            let mut leaves = vec![];
+            t.leaves(&mut leaves);
+            for id in leaves {
+                if boxes.iter().any(|b| b.node == id) {
+                    continue;
+                }
+                let n = self.node(id).unwrap();
+                let mut bbox = Bbox::empty();
+                for p in self.leaf_parts(n) {
+                    bbox.union(p.bbox());
+                }
+                if let NodeKind::Shape { geom } = &n.kind {
+                    bbox = geom.bbox();
+                }
+                if !bbox.is_empty() {
+                    boxes.push(LeafBox { node: id, bbox });
+                }
+            }
+            // Operations get the box of what they draw.
+            fn ops<'a>(t: &'a Tree, out: &mut Vec<&'a Tree>) {
+                if let Tree::Op { children, .. } = t {
+                    out.push(t);
+                    children.iter().flatten().for_each(|c| ops(c, out));
+                }
+            }
+            let mut op_trees = vec![];
+            ops(&t, &mut op_trees);
+            for op in op_trees {
+                let mut bbox = Bbox::empty();
+                self.resolve(op, true).iter().for_each(|p| bbox.union(p.path.bbox()));
+                if !bbox.is_empty() {
+                    boxes.push(LeafBox { node: op.node(), bbox });
+                }
+            }
+            layers.push(self.layer_view(&t, None));
+        }
+        layers.reverse();
+        let elements: Vec<Element> = render.iter().flat_map(|i| i.elements.clone()).collect();
+        CanvasView { id: c.id, name: c.name.clone(), x: c.x, y: c.y, layers, svg: self.svg_of(&elements), render, boxes }
+    }
+
+    pub fn export_svg(&self, canvas: u32) -> Result<String, Error> {
+        Ok(self.canvas_view(self.canvas(canvas)?).svg)
+    }
+
+    /// Inner SVG markup (no <svg> wrapper) of a set of pieces, fitted into a
+    /// `box_` square viewBox starting at 0 0.
+    fn thumb(&self, pieces: &[Piece]) -> String {
+        let mut b = Bbox::empty();
+        pieces.iter().for_each(|p| b.union(p.path.bbox()));
+        if b.is_empty() {
+            return String::new();
+        }
+        let pad = self.settings.stroke;
+        let side = b.w.max(b.h) + pad * 2.0;
+        let (ox, oy) = (b.x - pad - (side - b.w - pad * 2.0) / 2.0, b.y - pad - (side - b.h - pad * 2.0) / 2.0);
+        let body: String = pieces.iter().map(|p| format!(r#"<path d="{}"/>"#, p.element().to_path())).collect();
+        format!(r#"<svg viewBox="{} {} {} {}" fill="none" stroke="currentColor" stroke-width="{}" stroke-linecap="{}" stroke-linejoin="{}">{}</svg>"#,
+            fmt(ox), fmt(oy), fmt(side), fmt(side), fmt(self.settings.stroke), self.settings.linecap, self.settings.linejoin, body)
+    }
+
+    pub fn view(&self) -> ProjectView {
+        let mut thumbs = BTreeMap::new();
+        for n in &self.nodes {
+            if let Some(t) = self.eval(n.id, 0) {
+                thumbs.insert(n.id, self.thumb(&self.resolve(&t, false)));
+            }
+        }
+        let assets = self
+            .assets
+            .iter()
+            .map(|a| {
+                let pieces: Vec<Piece> = a.paths.iter().flat_map(|d| parse_d(d)).map(|path| Piece { shape: 0, path, clean: None, corners: None }).collect();
+                AssetView {
+                    id: a.id,
+                    name: a.name.clone(),
+                    w: a.w,
+                    h: a.h,
+                    svg: self.thumb(&pieces),
+                    uses: self.nodes.iter().filter(|n| matches!(n.kind, NodeKind::Instance { asset, .. } if asset == a.id)).count(),
+                }
+            })
+            .collect();
+        ProjectView {
+            settings: self.settings.clone(),
+            nodes: self.nodes.clone(),
+            edges: self.edges.clone(),
+            canvases: self.canvases.iter().map(|c| self.canvas_view(c)).collect(),
+            assets,
+            thumbs,
+        }
+    }
 }
 
 #[cfg(test)]

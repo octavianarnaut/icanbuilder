@@ -3,190 +3,612 @@ use geom::pt;
 
 const HEAD: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">"#;
 
-fn ws_with(prims: &[&str]) -> (Workspace, u32, Vec<u32>) {
-    let mut w = Workspace::new();
-    let a = w.artboards[0].id;
-    let ids = prims.iter().map(|p| w.add_shape(a, p).unwrap()).collect();
-    (w, a, ids)
+fn one() -> (Project, u32) {
+    let mut p = Project::empty();
+    let c = p.add_canvas(None, None);
+    (p, c)
 }
 
-fn svg(w: &Workspace, a: u32) -> String {
-    w.export_svg(a).unwrap()
-}
-
-#[test]
-fn artboards() {
-    let mut w = Workspace::new();
-    assert_eq!(w.artboards.len(), 1);
-    w.add_artboard();
-    assert_eq!(w.artboards[1].name, "Icon 2");
-    let id = w.artboards[1].id;
-    w.rename_artboard(id, "  Weather ").unwrap();
-    w.rename_artboard(id, "   ").unwrap(); // blank names are ignored
-    assert_eq!(w.artboards[1].name, "Weather");
+fn rect(x: f64, y: f64, w: f64, h: f64) -> Geom {
+    Geom::Rect { x, y, w, h }
 }
 
 #[test]
-fn base_primitives_use_lucide_defaults() {
-    let (w, a, _) = ws_with(&["square"]);
-    assert_eq!(svg(&w, a), format!(r#"{HEAD}<rect x="3" y="3" width="18" height="18" rx="2"/></svg>"#));
-    let (w, a, _) = ws_with(&["circle"]);
-    assert_eq!(svg(&w, a), format!(r#"{HEAD}<circle cx="12" cy="12" r="10"/></svg>"#));
+fn a_new_file_is_an_empty_artboard() {
+    let p = Project::empty();
+    let v = p.view();
+    assert!(v.canvases.is_empty() && v.nodes.is_empty() && v.assets.is_empty());
 }
 
 #[test]
-fn layer_names_count_up() {
-    let (w, _, _) = ws_with(&["circle", "chevron", "circle"]);
-    let names: Vec<_> = w.artboards[0].layers.iter().map(|l| l.name.as_str()).collect();
-    assert_eq!(names, ["Circle", "Chevron", "Circle 2"]);
+fn canvases_line_up_left_to_right() {
+    let mut p = Project::empty();
+    let a = p.add_canvas(None, None);
+    let b = p.add_canvas(None, None);
+    let v = p.view();
+    assert_eq!(v.canvases[0].name, "Icon");
+    assert_eq!(v.canvases[1].name, "Icon 2");
+    assert!(v.canvases[1].x > v.canvases[0].x + 24.0);
+    assert_ne!(a, b);
 }
 
 #[test]
-fn chevron_directions_are_quarter_turns() {
-    let (mut w, a, ids) = ws_with(&["chevron"]);
-    assert!(svg(&w, a).contains(r#"d="M9 6L15 12L9 18""#)); // default: right
-    w.set_direction(a, ids[0], 6).unwrap();
-    assert!(svg(&w, a).contains(r#"d="M15 18L9 12L15 6""#)); // left
-    w.set_direction(a, ids[0], 1).unwrap(); // diagonal not supported
-    assert!(svg(&w, a).contains(r#"d="M9 6L15 12L9 18""#));
+fn every_drawn_shape_is_its_own_node() {
+    let (mut p, c) = one();
+    let r = p.add_shape(c, rect(3.0, 3.0, 18.0, 18.0)).unwrap();
+    let e = p.add_shape(c, Geom::Ellipse { x: 2.0, y: 2.0, w: 20.0, h: 20.0 }).unwrap();
+    assert!(p.edges.is_empty());
+    assert_eq!(p.node(r).unwrap().name, "Rectangle");
+    assert_eq!(p.node(e).unwrap().name, "Ellipse");
+    assert_eq!(
+        p.export_svg(c).unwrap(),
+        format!(r#"{HEAD}<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="12" cy="12" r="10"/></svg>"#)
+    );
 }
 
 #[test]
-fn arrow_has_diagonals() {
-    let (mut w, a, ids) = ws_with(&["arrow"]);
-    w.set_direction(a, ids[0], 1).unwrap();
-    assert!(svg(&w, a).contains(r#"d="M7 17L17 7""#));
+fn corner_radius_comes_from_the_family() {
+    let (mut p, c) = one();
+    p.add_shape(c, rect(3.0, 3.0, 18.0, 18.0)).unwrap();
+    p.set_settings(Settings { radius: 4.0, ..Settings::default() });
+    assert!(p.export_svg(c).unwrap().contains(r#"rx="4""#));
+    p.set_settings(Settings { radius: 0.0, ..Settings::default() });
+    assert!(!p.export_svg(c).unwrap().contains("rx="));
 }
 
 #[test]
-fn size_steps_by_two_and_floors_at_minus_four() {
-    let (mut w, a, ids) = ws_with(&["chevron"]);
-    w.set_size(a, ids[0], -10).unwrap();
-    assert!(svg(&w, a).contains(r#"d="M10 8L14 12L10 16""#));
-    w.set_size(a, ids[0], 99).unwrap();
-    let LayerKind::Shape(s) = &w.artboards[0].layers[0].kind else { panic!() };
-    assert_eq!(s.size, 10); // capped at span 22
+fn polygon_fills_its_box() {
+    let (mut p, c) = one();
+    p.set_settings(Settings { radius: 0.0, ..Settings::default() });
+    p.add_shape(c, Geom::Polygon { x: 4.0, y: 4.0, w: 16.0, h: 14.0, sides: 3 }).unwrap();
+    let svg = p.export_svg(c).unwrap();
+    assert!(svg.contains("M12 4L20 18L4 18L12 4Z"), "{svg}");
 }
 
 #[test]
-fn moves_snap_to_grid() {
-    let (mut w, a, ids) = ws_with(&["arrow"]);
-    w.move_layers(a, &ids, 2.4, -3.6).unwrap();
-    let LayerKind::Shape(s) = &w.artboards[0].layers[0].kind else { panic!() };
-    assert_eq!((s.x, s.y), (2.0, -4.0));
+fn rounded_triangle_stays_inside_its_box() {
+    let (mut p, c) = one();
+    let t = p.add_shape(c, Geom::Polygon { x: 4.0, y: 4.0, w: 16.0, h: 14.0, sides: 3 }).unwrap();
+    let parts = p.leaf_parts(p.node(t).unwrap());
+    let b = parts[0].bbox();
+    assert!(b.x >= 3.99 && b.y >= 3.99 && b.x + b.w <= 20.01 && b.y + b.h <= 18.01, "{b:?}");
+    assert!(b.y > 4.2, "top corner should be rounded: {b:?}");
 }
 
 #[test]
-fn loose_layers_never_cut_each_other() {
-    let (mut w, a, ids) = ws_with(&["circle", "arrow"]);
-    w.move_layers(a, &ids[1..], -6.0, 0.0).unwrap();
-    assert!(svg(&w, a).contains("<circle"), "no Boolean, no gap");
+fn pen_paths_draw_lines_and_curves() {
+    let (mut p, c) = one();
+    let a = |x, y| Anchor { x, y, ix: 0.0, iy: 0.0, ox: 0.0, oy: 0.0 };
+    let curve = Anchor { x: 12.0, y: 4.0, ix: -4.0, iy: 0.0, ox: 4.0, oy: 0.0 };
+    p.add_shape(c, Geom::Path { points: vec![a(4.0, 12.0), curve, a(20.0, 12.0)], closed: false }).unwrap();
+    let svg = p.export_svg(c).unwrap();
+    assert!(svg.contains("M4 12C4 12 8 4 12 4C16 4 20 12 20 12"), "{svg}");
 }
 
 #[test]
-fn subtract_boolean_cuts_lower_with_upper() {
-    let (mut w, a, ids) = ws_with(&["circle", "arrow"]);
-    w.move_layers(a, &ids[1..], -6.0, 0.0).unwrap();
-    let b = w.make_boolean(a, ids[1], ids[0]).unwrap(); // selection order doesn't matter
-    let layers = &w.artboards[0].layers;
-    assert_eq!(layers.len(), 1);
-    assert_eq!(layers[0].id, b);
-    let render = w.artboards[0].render(&w.style);
-    let circle = render.iter().find(|r| r.shape == ids[0]).unwrap();
-    assert!(circle.elements.iter().all(|e| matches!(e, Element::Path { .. })), "circle got gaps");
-    let arrow = render.iter().find(|r| r.shape == ids[1]).unwrap();
-    assert_eq!(arrow.elements.len(), 2, "cutter stays whole");
-
-    // Swapping makes the circle the cutter: now the arrow is cut instead.
-    w.swap_boolean(a, b).unwrap();
-    assert!(svg(&w, a).contains("<circle"));
-
-    // Hiding the cutter turns the cut off, like disabling a Boolean child.
-    w.swap_boolean(a, b).unwrap();
-    w.set_visible(a, ids[1], false).unwrap();
-    assert!(svg(&w, a).contains("<circle") && !svg(&w, a).contains("<path"));
-
-    // Releasing gives back the two untouched layers.
-    w.set_visible(a, ids[1], true).unwrap();
-    w.release_boolean(a, b).unwrap();
-    assert_eq!(w.artboards[0].layers.iter().map(|l| l.id).collect::<Vec<_>>(), ids);
-    assert!(svg(&w, a).contains("<circle"));
+fn ellipse_that_isnt_round_is_a_path() {
+    let (mut p, c) = one();
+    p.add_shape(c, Geom::Ellipse { x: 2.0, y: 6.0, w: 20.0, h: 12.0 }).unwrap();
+    let svg = p.export_svg(c).unwrap();
+    assert!(svg.contains("<path d=\"M12 6C"), "{svg}");
 }
 
 #[test]
-fn gap_setting_changes_clearance() {
-    let (mut w, a, ids) = ws_with(&["circle", "chevron"]);
-    w.move_layers(a, &ids[1..], -5.0, 0.0).unwrap();
-    let b = w.make_boolean(a, ids[0], ids[1]).unwrap();
-    let path_len = |w: &Workspace| svg(w, a).len();
-    w.set_boolean(a, b, BoolOp::Subtract, 0.0).unwrap();
-    let small = path_len(&w);
-    w.set_boolean(a, b, BoolOp::Subtract, 6.0).unwrap();
-    assert_ne!(small, path_len(&w));
+fn subtract_cuts_the_base_with_the_cutter() {
+    let (mut p, c) = one();
+    let line = p.add_shape(c, Geom::Line { x1: 3.0, y1: 12.0, x2: 21.0, y2: 12.0 }).unwrap();
+    let dot = p.add_shape(c, Geom::Ellipse { x: 10.0, y: 10.0, w: 4.0, h: 4.0 }).unwrap();
+    let s = p.combine(&[line, dot], true).unwrap();
+    assert!(p.node(s).unwrap().kind.is_subtract());
+    let v = p.canvas_view(&p.canvases[0].clone());
+    // The line is cut into two pieces around the dot, the dot stays whole.
+    let line_items: Vec<_> = v.render.iter().filter(|i| i.shape == line).collect();
+    assert_eq!(line_items[0].elements.len(), 2, "{:?}", v.render);
+    // Gap: dot radius 2 + clearance (stroke 2 + gap 2) = 6 from the center.
+    assert!(v.svg.contains("M3 12L6 12"), "{}", v.svg);
+    assert!(v.svg.contains("M18 12L21 12"), "{}", v.svg);
+    assert!(v.svg.contains(r#"<circle cx="12" cy="12" r="2"/>"#));
 }
 
 #[test]
-fn nested_boolean_acts_as_one_operand() {
-    // Two strokes cut a square together: (square − chevron) − arrow.
-    let (mut w, a, ids) = ws_with(&["square", "chevron", "arrow"]);
-    w.move_layers(a, &ids[1..2], -8.0, 0.0).unwrap();
-    w.move_layers(a, &ids[2..3], 8.0, 0.0).unwrap();
-    let inner = w.make_boolean(a, ids[0], ids[1]).unwrap();
-    let outer = w.make_boolean(a, inner, ids[2]).unwrap();
-    assert_eq!(w.artboards[0].layers.len(), 1);
-    let render = w.artboards[0].render(&w.style);
-    let square = render.iter().find(|r| r.shape == ids[0]).unwrap();
-    assert!(square.elements.len() >= 2, "cut on both sides: {:?}", square.elements);
-
-    // Moving the outer Boolean moves every shape in it once.
-    w.move_layers(a, &[outer, ids[0]], 1.0, 0.0).unwrap();
-    let Some(Layer { kind: LayerKind::Shape(s), .. }) = w.artboards[0].layer(ids[0]) else { panic!() };
-    assert_eq!(s.x, 1.0);
-
-    // A nested Boolean can't be released into a parent that would get three children.
-    assert_eq!(w.release_boolean(a, inner), Err(Error::NotTopLevel(inner)));
+fn bezier_cutters_and_bases_work() {
+    let (mut p, c) = one();
+    let base = p.add_shape(c, Geom::Ellipse { x: 2.0, y: 6.0, w: 20.0, h: 12.0 }).unwrap();
+    let cut = p.add_shape(c, Geom::Line { x1: 12.0, y1: 0.0, x2: 12.0, y2: 24.0 }).unwrap();
+    p.combine(&[base, cut], true).unwrap();
+    let v = p.canvas_view(&p.canvases[0].clone());
+    let pieces = &v.render.iter().find(|i| i.shape == base).unwrap().elements;
+    assert_eq!(pieces.len(), 2, "{pieces:?}");
 }
 
 #[test]
-fn deleting_a_child_unwraps_its_boolean() {
-    let (mut w, a, ids) = ws_with(&["circle", "arrow"]);
-    w.make_boolean(a, ids[0], ids[1]).unwrap();
-    w.delete_layer(a, ids[1]).unwrap();
-    let layers = &w.artboards[0].layers;
-    assert_eq!(layers.len(), 1);
-    assert_eq!(layers[0].id, ids[0]);
+fn nodes_only_connect_on_their_canvas() {
+    let mut p = Project::empty();
+    let a = p.add_canvas(None, None);
+    let b = p.add_canvas(None, None);
+    let r = p.add_shape(a, rect(3.0, 3.0, 18.0, 18.0)).unwrap();
+    let u = p.add_op(b, NodeKind::union(), 0.0, 0.0).unwrap();
+    assert_eq!(p.connect(r, u, 0), Err(Error::OtherCanvas));
 }
 
 #[test]
-fn boolean_needs_two_top_level_layers() {
-    let (mut w, a, ids) = ws_with(&["circle", "arrow", "square"]);
-    assert_eq!(w.make_boolean(a, ids[0], ids[0]), Err(Error::NeedTwoTopLevel));
-    w.make_boolean(a, ids[0], ids[1]).unwrap();
-    assert_eq!(w.make_boolean(a, ids[0], ids[2]), Err(Error::NeedTwoTopLevel));
+fn connections_dont_loop() {
+    let (mut p, c) = one();
+    let r = p.add_shape(c, rect(3.0, 3.0, 18.0, 18.0)).unwrap();
+    let u1 = p.add_op(c, NodeKind::union(), 0.0, 0.0).unwrap();
+    let u2 = p.add_op(c, NodeKind::union(), 0.0, 0.0).unwrap();
+    p.connect(r, u1, 0).unwrap();
+    p.connect(u1, u2, 0).unwrap();
+    assert_eq!(p.connect(u2, u1, 1), Err(Error::Cycle));
 }
 
 #[test]
-fn gap_leaves_exact_clearance() {
-    let clearance = 2.0 + DEFAULT_GAP;
-    let circle = geom::Path::circle(pt(12.0, 12.0), 10.0);
-    let cutter = geom::Path::polyline(&[pt(0.0, 12.0), pt(24.0, 12.0)]);
-    let pieces = geom::knockout(&circle, &cutter.segs, clearance).unwrap();
-    assert_eq!(pieces.len(), 2, "a line through a circle makes two gaps");
-    for p in &pieces {
-        for s in &p.segs {
-            for t in [0.0, 0.5, 1.0] {
-                assert!(cutter.segs[0].dist(s.at(t)) >= clearance - 1e-6);
+fn combining_many_subtracts_the_rest_from_the_bottom_one() {
+    let (mut p, c) = one();
+    let base = p.add_shape(c, rect(3.0, 3.0, 18.0, 18.0)).unwrap();
+    let a = p.add_shape(c, Geom::Line { x1: 0.0, y1: 8.0, x2: 24.0, y2: 8.0 }).unwrap();
+    let b = p.add_shape(c, Geom::Line { x1: 0.0, y1: 16.0, x2: 24.0, y2: 16.0 }).unwrap();
+    let s = p.combine(&[b, a, base], true).unwrap();
+    let base_in = p.edges.iter().find(|e| e.to == s && e.port == 0).unwrap();
+    assert_eq!(base_in.from, base);
+    assert_eq!(p.roots_on(c), vec![s]);
+}
+
+#[test]
+fn moving_an_operation_moves_its_shapes() {
+    let (mut p, c) = one();
+    let a = p.add_shape(c, rect(3.0, 3.0, 8.0, 8.0)).unwrap();
+    let b = p.add_shape(c, rect(13.0, 13.0, 8.0, 8.0)).unwrap();
+    let u = p.combine(&[a, b], false).unwrap();
+    p.move_shapes(&[u], 1.0, 2.0).unwrap();
+    assert_eq!(p.node(a).unwrap().kind, NodeKind::Shape { geom: rect(4.0, 5.0, 8.0, 8.0) });
+    assert_eq!(p.node(b).unwrap().kind, NodeKind::Shape { geom: rect(14.0, 15.0, 8.0, 8.0) });
+}
+
+#[test]
+fn resizing_a_path_scales_its_handles() {
+    let (mut p, c) = one();
+    let pts = vec![
+        Anchor { x: 0.0, y: 0.0, ix: 0.0, iy: 0.0, ox: 2.0, oy: 0.0 },
+        Anchor { x: 10.0, y: 10.0, ix: 0.0, iy: -2.0, ox: 0.0, oy: 0.0 },
+    ];
+    let id = p.add_shape(c, Geom::Path { points: pts, closed: false }).unwrap();
+    let NodeKind::Shape { geom } = &p.node(id).unwrap().kind else { panic!() };
+    let b = geom.bbox();
+    p.set_box(id, b.x, b.y, b.w * 2.0, b.h * 2.0).unwrap();
+    let NodeKind::Shape { geom: Geom::Path { points, .. } } = &p.node(id).unwrap().kind else { panic!() };
+    assert!((points[0].ox - 4.0).abs() < 1e-9 && (points[1].iy + 4.0).abs() < 1e-9, "{points:?}");
+}
+
+#[test]
+fn canvas_size_scales_the_drawings() {
+    let (mut p, c) = one();
+    let r = p.add_shape(c, rect(3.0, 3.0, 18.0, 18.0)).unwrap();
+    p.set_settings(Settings { size: 48.0, ..Settings::default() });
+    assert_eq!(p.node(r).unwrap().kind, NodeKind::Shape { geom: rect(6.0, 6.0, 36.0, 36.0) });
+}
+
+#[test]
+fn assets_save_a_whole_boolean_and_place_anywhere() {
+    let mut p = Project::empty();
+    let a = p.add_canvas(None, None);
+    let b = p.add_canvas(None, None);
+    let line = p.add_shape(a, Geom::Line { x1: 3.0, y1: 12.0, x2: 21.0, y2: 12.0 }).unwrap();
+    let dot = p.add_shape(a, Geom::Ellipse { x: 10.0, y: 10.0, w: 4.0, h: 4.0 }).unwrap();
+    let s = p.combine(&[line, dot], true).unwrap();
+    p.rename_node(s, "Slider").unwrap();
+    let asset = p.save_asset(s, None).unwrap();
+    let v = p.view();
+    assert_eq!(v.assets[0].name, "Slider");
+    assert!((v.assets[0].w - 18.0).abs() < 1e-6 && (v.assets[0].h - 4.0).abs() < 1e-6, "{:?}", v.assets[0]);
+    let inst = p.place_asset(asset, b, 12.0, 12.0).unwrap();
+    let svg = p.export_svg(b).unwrap();
+    assert!(svg.contains("M3 12L6 12"), "{svg}");
+    assert_eq!(p.view().assets[0].uses, 1);
+    // Scaling keeps the aspect.
+    p.set_box(inst, 3.0, 11.0, 9.0, 9.0).unwrap();
+    let NodeKind::Instance { scale, .. } = p.node(inst).unwrap().kind else { panic!() };
+    assert!((scale - 0.5).abs() < 1e-9);
+    // Deleting the asset removes its copies.
+    p.delete_asset(asset).unwrap();
+    assert!(p.node(inst).is_err());
+}
+
+#[test]
+fn copies_keep_their_wiring() {
+    let mut p = Project::empty();
+    let a = p.add_canvas(None, None);
+    let b = p.add_canvas(None, None);
+    let line = p.add_shape(a, Geom::Line { x1: 3.0, y1: 12.0, x2: 21.0, y2: 12.0 }).unwrap();
+    let dot = p.add_shape(a, Geom::Ellipse { x: 10.0, y: 10.0, w: 4.0, h: 4.0 }).unwrap();
+    let s = p.combine(&[line, dot], true).unwrap();
+    let out = p.copy_nodes(&[s], b, 0.0, 0.0, 0.0).unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(p.export_svg(a).unwrap(), p.export_svg(b).unwrap());
+    assert_eq!(p.roots_on(b), out);
+}
+
+#[test]
+fn deleting_a_canvas_removes_its_nodes() {
+    let (mut p, c) = one();
+    p.add_shape(c, rect(3.0, 3.0, 18.0, 18.0)).unwrap();
+    p.delete_canvas(c).unwrap();
+    assert!(p.nodes.is_empty());
+}
+
+#[test]
+fn hidden_shapes_dont_draw() {
+    let (mut p, c) = one();
+    let r = p.add_shape(c, rect(3.0, 3.0, 18.0, 18.0)).unwrap();
+    p.set_hidden(r, true);
+    assert_eq!(p.export_svg(c).unwrap(), format!("{HEAD}</svg>"));
+}
+
+#[test]
+fn arcs_parse_to_the_right_center() {
+    let paths = geom::parse_d("M5 21a7 7 0 0 1 14 0");
+    let Seg::Arc { c, r, sweep, .. } = paths[0].segs[0] else { panic!() };
+    assert!((c.x - 12.0).abs() < 1e-9 && (c.y - 21.0).abs() < 1e-9 && (r - 7.0).abs() < 1e-9);
+    assert!(sweep > 0.0);
+}
+
+#[test]
+fn cubic_round_trips_through_path_data() {
+    let path = Path { segs: vec![Seg::Cubic(pt(0.0, 0.0), pt(4.0, 0.0), pt(8.0, 4.0), pt(8.0, 8.0))], closed: false };
+    let back = geom::parse_d(&path.to_d());
+    assert_eq!(back[0], path);
+}
+
+#[test]
+fn files_save_rename_and_switch() {
+    let dir = std::env::temp_dir().join(format!("icon-builder-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut w = store::Workspace::open(dir.clone());
+    assert_eq!(w.current, "Untitled");
+    w.call("add_canvas", &serde_json::json!({})).unwrap();
+    w.call("rename_file", &serde_json::json!({"to": "Heroicons"})).unwrap();
+    w.call("new_file", &serde_json::json!({})).unwrap();
+    assert_eq!(w.current, "Untitled");
+    assert!(w.app.project.canvases.is_empty());
+    let list = w.list();
+    let names: Vec<&str> = list["files"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect();
+    assert!(names.contains(&"Heroicons") && names.contains(&"Untitled"));
+    w.call("open_file", &serde_json::json!({"name": "Heroicons"})).unwrap();
+    assert_eq!(w.app.project.canvases.len(), 1);
+    // Reopening the folder brings back the last file.
+    let w2 = store::Workspace::open(dir.clone());
+    assert_eq!(w2.current, "Heroicons");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cloner_linear_with_occlusion_makes_the_duplicate_icon() {
+    let (mut p, c) = one();
+    p.set_settings(Settings { radius: 0.0, ..Settings::default() });
+    let r = p.add_shape(c, rect(4.0, 4.0, 12.0, 12.0)).unwrap();
+    let cl = p.add_op(c, NodeKind::cloner("linear", 24.0), 0.0, 0.0).unwrap();
+    p.connect(r, cl, 0).unwrap();
+    // Without occlusion: two plain squares, 4 px apart.
+    let NodeKind::Cloner { .. } = p.node(cl).unwrap().kind else { panic!() };
+    let svg = p.export_svg(c).unwrap();
+    assert!(svg.contains(r#"<rect x="4" y="4" width="12" height="12"/><rect x="8" y="8" width="12" height="12"/>"#), "{svg}");
+    let mut k = p.node(cl).unwrap().kind.clone();
+    if let NodeKind::Cloner { occlude, .. } = &mut k { *occlude = true; }
+    p.set_kind(cl, k).unwrap();
+    let v = p.canvas_view(&p.canvases[0].clone());
+    let all: Vec<_> = v.render.iter().flat_map(|i| i.elements.clone()).collect();
+    // The front square is whole; the back one loses the part under the front one.
+    assert!(all.contains(&Element::Rect { x: 8.0, y: 8.0, w: 12.0, h: 12.0, rx: 0.0 }), "{all:?}");
+    let back: Vec<_> = all.iter().filter(|e| matches!(e, Element::Path { .. })).collect();
+    assert!(!back.is_empty());
+    for e in back {
+        let Element::Path { d } = e else { unreachable!() };
+        for path in geom::parse_d(d) {
+            for s in &path.segs {
+                let m = s.at(0.5);
+                assert!(!(m.x > 7.0 && m.y > 7.0), "back copy shows inside the front one: {d}");
             }
         }
     }
 }
 
 #[test]
-fn errors() {
-    let (mut w, a, ids) = ws_with(&["circle"]);
-    assert_eq!(w.add_shape(a, "nope"), Err(Error::NoPrimitive("nope".into())));
-    assert_eq!(w.add_shape(999, "circle"), Err(Error::NoArtboard(999)));
-    assert_eq!(w.swap_boolean(a, ids[0]), Err(Error::NotABoolean(ids[0])));
-    w.delete_layer(a, ids[0]).unwrap();
-    assert_eq!(w.delete_layer(a, ids[0]), Err(Error::NoLayer(ids[0])));
+fn cloner_radial_turns_copies_around_the_center() {
+    let (mut p, c) = one();
+    let ray = p.add_shape(c, Geom::Line { x1: 12.0, y1: 2.0, x2: 12.0, y2: 4.0 }).unwrap();
+    let cl = p.add_op(c, NodeKind::cloner("radial", 24.0), 0.0, 0.0).unwrap();
+    p.connect(ray, cl, 0).unwrap();
+    let svg = p.export_svg(c).unwrap();
+    assert_eq!(svg.matches("<path").count(), 8, "{svg}");
+    assert!(svg.contains("M22 12L20 12"), "{svg}");
+}
+
+#[test]
+fn cloner_grid_makes_rows_and_columns() {
+    let (mut p, c) = one();
+    let r = p.add_shape(c, rect(3.0, 3.0, 7.0, 7.0)).unwrap();
+    let cl = p.add_op(c, NodeKind::cloner("grid", 24.0), 0.0, 0.0).unwrap();
+    p.connect(r, cl, 0).unwrap();
+    let svg = p.export_svg(c).unwrap();
+    assert_eq!(svg.matches("<rect").count(), 4, "{svg}");
+}
+
+#[test]
+fn isometric_top_turns_a_square_into_a_rhombus() {
+    let (mut p, c) = one();
+    p.set_settings(Settings { radius: 0.0, ..Settings::default() });
+    let r = p.add_shape(c, rect(4.0, 4.0, 16.0, 16.0)).unwrap();
+    let iso = p.add_op(c, NodeKind::Isometric { face: "top".into(), angle: 30.0 }, 0.0, 0.0).unwrap();
+    p.connect(r, iso, 0).unwrap();
+    let v = p.canvas_view(&p.canvases[0].clone());
+    let b = v.boxes.iter().find(|b| b.node == iso).unwrap().bbox;
+    assert!((b.w - 16.0).abs() < 1e-6, "{b:?}");
+    assert!((b.h - 16.0 * (30f64).to_radians().tan()).abs() < 1e-6, "{b:?}");
+    assert!((b.center().x - 12.0).abs() < 1e-6 && (b.center().y - 12.0).abs() < 1e-6);
+}
+
+#[test]
+fn early_subtract_and_union_files_still_open() {
+    let dir = std::env::temp_dir().join(format!("icon-builder-migrate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut p = Project::empty();
+    let c = p.add_canvas(None, None);
+    let a = p.add_shape(c, rect(3.0, 3.0, 8.0, 8.0)).unwrap();
+    let b = p.add_shape(c, rect(9.0, 9.0, 8.0, 8.0)).unwrap();
+    let s = p.combine(&[a, b], true).unwrap();
+    let mut json = serde_json::to_value(&p).unwrap();
+    for n in json["nodes"].as_array_mut().unwrap() {
+        if n["id"] == s {
+            n.as_object_mut().unwrap().remove("op");
+            n["type"] = serde_json::json!("subtract");
+        }
+    }
+    std::fs::write(dir.join("Old.iconfamily"), json.to_string()).unwrap();
+    let w = store::Workspace::open(dir.clone());
+    assert_eq!(w.current, "Old");
+    assert!(w.app.project.node(s).unwrap().kind.is_subtract());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn group_bundles_shapes_and_ungroups() {
+    let mut p = Project::empty();
+    let c = p.add_canvas(None, None);
+    let bars: Vec<u32> = (0..3)
+        .map(|i| p.add_shape(c, Geom::Line { x1: 4.0, y1: 6.0 + 6.0 * i as f64, x2: 20.0, y2: 6.0 + 6.0 * i as f64 }).unwrap())
+        .collect();
+    let dot = p.add_shape(c, Geom::Ellipse { x: 10.0, y: 10.0, w: 4.0, h: 4.0 }).unwrap();
+    let g = p.group(&bars).unwrap();
+    assert_eq!(p.inputs_of(g), bars);
+    assert!(p.is_root(g));
+    // Drawn exactly as before.
+    let v = p.canvas_view(&p.canvases[0]);
+    assert_eq!(v.layers.len(), 2);
+    // One wire subtracts the dot from all three bars.
+    let s = p.combine(&[g, dot], true).unwrap();
+    assert_eq!(p.inputs_of(s), vec![g, dot]);
+    let pieces = p.resolve(&p.eval(s, 0).unwrap(), false);
+    assert!(pieces.len() > 4, "the middle bar is cut in two");
+    // A group inside the group.
+    let inner = p.group(&bars[..2]).unwrap();
+    assert_eq!(p.inputs_of(g), vec![inner, bars[2]]);
+    assert_eq!(p.inputs_of(inner), bars[..2].to_vec());
+    // Ungrouping puts the members back in its place.
+    assert_eq!(p.ungroup(inner).unwrap(), bars[..2].to_vec());
+    assert_eq!(p.inputs_of(g), bars);
+    // A group feeding a two-input node can't spill three members into it.
+    assert!(p.ungroup(g).is_err());
+    p.delete_nodes(&[s]);
+    let kids = p.ungroup(g).unwrap();
+    assert_eq!(kids, bars);
+    assert!(bars.iter().all(|b| p.is_root(*b)));
+    // Saved as an asset, a group keeps all its members.
+    let g2 = p.group(&bars).unwrap();
+    let a = p.save_asset(g2, None).unwrap();
+    assert_eq!(p.assets.iter().find(|x| x.id == a).unwrap().paths.len(), 3);
+}
+
+#[test]
+fn wiring_into_a_group_appends_and_disconnect_closes_the_hole() {
+    let mut p = Project::empty();
+    let c = p.add_canvas(None, None);
+    let a = p.add_shape(c, Geom::Rect { x: 2.0, y: 2.0, w: 6.0, h: 6.0 }).unwrap();
+    let b = p.add_shape(c, Geom::Rect { x: 12.0, y: 2.0, w: 6.0, h: 6.0 }).unwrap();
+    let d = p.add_shape(c, Geom::Rect { x: 2.0, y: 12.0, w: 6.0, h: 6.0 }).unwrap();
+    let g = p.add_op(c, NodeKind::Group { open: true }, 300.0, 0.0).unwrap();
+    p.connect(a, g, 0).unwrap();
+    p.connect(b, g, 99).unwrap();
+    p.connect(d, g, 1).unwrap();
+    assert_eq!(p.inputs_of(g), vec![a, d, b]);
+    let e = p.edges.iter().find(|e| e.from == d).unwrap().id;
+    p.disconnect(e).unwrap();
+    assert_eq!(p.inputs_of(g), vec![a, b]);
+    assert_eq!(p.edges.iter().filter(|e| e.to == g).map(|e| e.port).collect::<Vec<_>>().len(), 2);
+    assert!(p.edges.iter().filter(|e| e.to == g).all(|e| e.port < 2));
+}
+
+#[test]
+fn cloner_reverse_puts_the_first_copy_in_front() {
+    let (mut p, c) = one();
+    let r = p.add_shape(c, rect(4.0, 4.0, 10.0, 10.0)).unwrap();
+    let cl = p.add_op(c, NodeKind::cloner("linear", 24.0), 300.0, 0.0).unwrap();
+    p.connect(r, cl, 0).unwrap();
+    let mut k = p.node(cl).unwrap().kind.clone();
+    if let NodeKind::Cloner { occlude, dx, dy, count, .. } = &mut k {
+        *occlude = true;
+        *dx = 5.0;
+        *dy = 5.0;
+        *count = 2;
+    }
+    p.set_kind(cl, k.clone()).unwrap();
+    let front = |p: &Project| {
+        let pieces = p.resolve(&p.eval(cl, 0).unwrap(), false);
+        // The copy drawn whole (a clean closed rect) is the front one.
+        pieces.iter().filter(|x| x.path.closed).map(|x| x.path.bbox().x).collect::<Vec<_>>()
+    };
+    assert_eq!(front(&p), vec![9.0]);
+    if let NodeKind::Cloner { reverse, .. } = &mut k {
+        *reverse = true;
+    }
+    p.set_kind(cl, k).unwrap();
+    assert_eq!(front(&p), vec![4.0]);
+}
+
+fn set_bool(p: &mut Project, id: u32, f: impl FnOnce(&mut NodeKind)) {
+    let mut k = p.node(id).unwrap().kind.clone();
+    f(&mut k);
+    p.set_kind(id, k).unwrap();
+}
+
+/// The "controls" row: a bar with a ring knob near its left end.
+fn controls() -> (Project, u32) {
+    let (mut p, c) = one();
+    let bar = p.add_shape(c, Geom::Line { x1: 4.0, y1: 12.0, x2: 20.0, y2: 12.0 }).unwrap();
+    let ring = p.add_shape(c, Geom::Ellipse { x: 6.5, y: 10.0, w: 4.0, h: 4.0 }).unwrap();
+    let s = p.combine(&[bar, ring], true).unwrap();
+    (p, s)
+}
+
+fn bar_pieces(p: &Project, s: u32) -> Vec<(f64, f64)> {
+    let mut v: Vec<(f64, f64)> = p
+        .resolve(&p.eval(s, 0).unwrap(), false)
+        .iter()
+        .filter(|x| !x.path.closed)
+        .map(|x| {
+            let b = x.path.bbox();
+            ((b.x * 100.0).round() / 100.0, ((b.x + b.w) * 100.0).round() / 100.0)
+        })
+        .collect();
+    v.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    v
+}
+
+#[test]
+fn subtract_keeps_a_stub_by_squeezing_the_gap() {
+    let (mut p, s) = controls();
+    // Kept: the left end survives as a dot 0.5 px clear of the ring.
+    assert_eq!(bar_pieces(&p, s), vec![(4.0, 4.0), (14.5, 20.0)]);
+    set_bool(&mut p, s, |k| if let NodeKind::Boolean { stubs, .. } = k { *stubs = false });
+    assert_eq!(bar_pieces(&p, s), vec![(14.5, 20.0)]);
+}
+
+#[test]
+fn subtract_gap_per_side_joins_where_it_is_zero() {
+    let (mut p, s) = controls();
+    set_bool(&mut p, s, |k| {
+        if let NodeKind::Boolean { linked, sides, stubs, .. } = k {
+            *linked = false;
+            *sides = [1.0, 0.0, 1.0, 1.0];
+            *stubs = false;
+        }
+    });
+    // Nothing cut to the right of the ring: the bar runs into it.
+    let v = bar_pieces(&p, s);
+    assert_eq!(v.len(), 1);
+    assert!(v[0].0 <= 10.5 && v[0].1 == 20.0, "{v:?}");
+}
+
+#[test]
+fn subtract_hollow_clears_the_inside_of_closed_cutters() {
+    let (mut p, c) = one();
+    let ray = p.add_shape(c, Geom::Line { x1: 12.0, y1: 2.0, x2: 12.0, y2: 22.0 }).unwrap();
+    let sun = p.add_shape(c, Geom::Ellipse { x: 6.0, y: 6.0, w: 12.0, h: 12.0 }).unwrap();
+    let s = p.combine(&[ray, sun], true).unwrap();
+    let count = |p: &Project| p.resolve(&p.eval(s, 0).unwrap(), false).iter().filter(|x| !x.path.closed).count();
+    assert_eq!(count(&p), 3, "two rays and the bit inside");
+    set_bool(&mut p, s, |k| if let NodeKind::Boolean { hollow, .. } = k { *hollow = true });
+    assert_eq!(count(&p), 2);
+}
+
+#[test]
+fn union_as_outline_merges_areas_and_rounds_the_result() {
+    let (mut p, c) = one();
+    let body = p.add_shape(c, rect(6.0, 10.0, 12.0, 11.0)).unwrap();
+    let pts = [(12.0, 2.0), (3.0, 10.0), (21.0, 10.0)];
+    let roof = p
+        .add_shape(c, Geom::Path { points: pts.iter().map(|&(x, y)| Anchor { x, y, ix: 0.0, iy: 0.0, ox: 0.0, oy: 0.0 }).collect(), closed: true })
+        .unwrap();
+    let u = p.combine(&[body, roof], false).unwrap();
+    set_bool(&mut p, u, |k| if let NodeKind::Boolean { outline, .. } = k { *outline = true });
+    let pieces = p.resolve(&p.eval(u, 0).unwrap(), false);
+    assert_eq!(pieces.len(), 1, "one outline");
+    let ring = pieces[0].corners.clone().unwrap();
+    // Roof apex, two eaves, two inner corners where roof meets body, two feet.
+    assert_eq!(ring.len(), 7, "{ring:?}");
+    assert!(!ring.iter().any(|q| (q.y - 10.0).abs() < 1e-6 && q.x > 6.5 && q.x < 17.5), "no line across the middle");
+    let b = pieces[0].path.bbox();
+    assert!(b.x > 3.0 && b.x < 5.0 && (b.y + b.h - 21.0).abs() < 1e-6, "{b:?}");
+}
+
+#[test]
+fn symmetry_mirrors_its_input_live() {
+    let (mut p, c) = one();
+    let r = p.add_shape(c, rect(3.0, 4.0, 6.0, 5.0)).unwrap();
+    let s = p.add_op(c, NodeKind::Symmetry { mode: "left-right".into(), around: "canvas".into(), cx: 12.0, cy: 12.0 }, 300.0, 0.0).unwrap();
+    p.connect(r, s, 0).unwrap();
+    let boxes = |p: &Project| {
+        let mut v: Vec<(f64, f64, f64, f64)> = p
+            .resolve(&p.eval(s, 0).unwrap(), false)
+            .iter()
+            .map(|x| {
+                let b = x.path.bbox();
+                let q = |v: f64| (v * 1000.0).round() / 1000.0;
+                (q(b.x), q(b.y), q(b.w), q(b.h))
+            })
+            .collect();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v
+    };
+    assert_eq!(boxes(&p), vec![(3.0, 4.0, 6.0, 5.0), (15.0, 4.0, 6.0, 5.0)]);
+    // Arcs stay arcs (rounded corners mirror exactly).
+    let pieces = p.resolve(&p.eval(s, 0).unwrap(), false);
+    assert!(pieces[1].path.segs.iter().any(|x| matches!(x, Seg::Arc { .. })));
+    // Editing the original moves the mirror the other way.
+    p.move_shapes(&[r], 1.0, 0.0).unwrap();
+    assert_eq!(boxes(&p), vec![(4.0, 4.0, 6.0, 5.0), (14.0, 4.0, 6.0, 5.0)]);
+    // Both axes: four quadrants.
+    let mut k = p.node(s).unwrap().kind.clone();
+    if let NodeKind::Symmetry { mode, .. } = &mut k { *mode = "both".into(); }
+    p.set_kind(s, k).unwrap();
+    assert_eq!(boxes(&p).len(), 4);
+    assert!(boxes(&p).contains(&(14.0, 15.0, 6.0, 5.0)));
+}
+
+#[test]
+fn isometric_faces_from_equal_squares_close_into_a_cube() {
+    let (mut p, c) = one();
+    let corners = |p: &mut Project, face: &str| {
+        let r = p.add_shape(c, rect(6.5, 6.5, 11.0, 11.0)).unwrap();
+        let iso = p.add_op(c, NodeKind::Isometric { face: face.into(), angle: 30.0 }, 300.0, 0.0).unwrap();
+        p.connect(r, iso, 0).unwrap();
+        let pieces = p.resolve(&p.eval(iso, 0).unwrap(), false);
+        pieces[0].corners.clone().unwrap()
+    };
+    let top = corners(&mut p, "top");
+    let left = corners(&mut p, "left");
+    let right = corners(&mut p, "right");
+    let len = |a: Pt, b: Pt| (a.dist(b) * 1000.0).round() / 1000.0;
+    // Every edge of every face has the same length.
+    let e = len(top[0], top[1]);
+    for f in [&top, &left, &right] {
+        for i in 0..4 {
+            assert_eq!(len(f[i], f[(i + 1) % 4]), e, "{f:?}");
+        }
+    }
+    // Shared corners: the faces meet edge to edge.
+    let has = |f: &Vec<Pt>, q: Pt| f.iter().any(|x| x.dist(q) < 1e-6);
+    let shared = |a: &Vec<Pt>, b: &Vec<Pt>| a.iter().filter(|q| has(b, **q)).count();
+    assert_eq!(shared(&top, &left), 2);
+    assert_eq!(shared(&top, &right), 2);
+    assert_eq!(shared(&left, &right), 2);
+}
+
+#[test]
+fn tiny_end_handles_are_written_as_none() {
+    let p = Path {
+        segs: vec![Seg::Cubic(pt(11.0, 9.4), pt(11.001, 9.39), pt(6.0, 16.0), pt(11.0, 21.1)), Seg::Cubic(pt(11.0, 21.1), pt(12.0, 22.0), pt(15.05, 20.0), pt(15.0, 20.0))],
+        closed: false,
+    };
+    assert_eq!(p.to_d(), "M11 9.4C11 9.4 6 16 11 21.1C12 22 15 20 15 20");
 }
