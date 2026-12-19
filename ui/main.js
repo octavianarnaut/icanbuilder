@@ -2589,7 +2589,7 @@ function renderGrid(force = false) {
       d.dataset.id = c.id;
       d.dataset.i = i;
       d.title = c.name;
-      d.innerHTML = `<div class="gbox" style="height:${m.cell}px">${focus ? pixelGrid(m.cell) : ""}${iconSvg(c)}</div>`;
+      d.innerHTML = `<div class="gbox" style="height:${m.cell}px">${focus ? pixelGrid(m.cell * 0.56) : ""}${iconSvg(c)}</div>`;
     }
     frag.appendChild(d);
   }
