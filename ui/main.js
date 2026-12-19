@@ -724,7 +724,7 @@ board.addEventListener("pointerdown", async (e) => {
     return;
   }
   if (e.button !== 0) return;
-  if (e.target.closest("#toolbar, #toast")) return;
+  if (e.target.closest("#toolbar, #toast, #crumbs, #usedin")) return;
   if (zoomKey) {
     // Z: click zooms in there; Z+⌥ zooms out.
     e.preventDefault();
@@ -2451,7 +2451,7 @@ $("zoom-btn").onclick = (e) => {
 
 window.addEventListener("keydown", async (e) => {
   const tag = e.target.tagName;
-  if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
+  if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") { if (e.key === "Escape") e.target.blur(); return; }
   const mod = e.metaKey || e.ctrlKey;
   const k = e.key.toLowerCase();
   if (!$("files").hidden) { if (e.key === "Escape") closeFiles(); return; }
