@@ -1296,7 +1296,7 @@ function nodeMeta(n) {
     const what = n.mode === "grid" ? `${n.cols} × ${n.rows} grid` : n.mode === "radial" ? `${n.count} around a point` : `${n.count} in a row`;
     return what + (n.occlude ? " · front hides back" : "");
   }
-  if (n.type === "boolean") return n.op === "subtract" ? "Cutter leaves a gap" : "Both drawn together";
+  if (n.type === "boolean") return n.op === "subtract" ? "Cutter leaves a gap" : n.outline ? "Merged into one outline" : "Both drawn together";
   if (n.type === "isometric") return `${n.face[0].toUpperCase() + n.face.slice(1)} face · ${fmt(n.angle)}°`;
   if (n.type === "group") { const k = childrenOf(n.id).length; return `${k} layer${k === 1 ? "" : "s"}`; }
   return "";
@@ -1320,7 +1320,7 @@ function paramPatch(n, key, v) {
 // The settings each operation shows for its mode: [key, label, step].
 function opParams(n) {
   if (n.type === "boolean") {
-    if (n.op !== "subtract") return [];
+    if (n.op !== "subtract") return [["outline", "Merge as outline", 0]];
     const gaps = n.linked === false ? [["sides.0", "Gap left", 0.25], ["sides.1", "Gap right", 0.25], ["sides.2", "Gap top", 0.25], ["sides.3", "Gap bottom", 0.25]] : [["gap", "Gap", 0.25]];
     return [["linked", "Same gap all round", 0], ...gaps, ["stubs", "Keep stubs", 0], ["hollow", "Hollow closed shapes", 0]];
   }
@@ -1777,7 +1777,12 @@ function opSettings(n, sec) {
         sec.appendChild(html(`<div class="lock">An end the cut would shorten below this is kept, a little closer to the cutter (a dot if there's no room).</div>`));
       }
       sec.appendChild(field("Inside loops", seg([[false, "Show"], [true, "Empty"]], !!n.hollow, (v) => set({ hollow: v }))));
-    } else sec.appendChild(html(`<div class="note" style="margin-top:10px">Draws both inputs together. Feed it into a Subtract to cut with both.</div>`));
+    } else {
+      sec.appendChild(field("Merge", seg([[false, "Ink"], [true, "Outline"]], !!n.outline, (v) => run("set_params", { id: n.id, params: { outline: v } }))));
+      sec.appendChild(html(`<div class="note" style="margin-top:10px">${n.outline
+        ? "Merges the areas of the closed shapes and draws only their outline, rounded with the family radius. Lines inside disappear; open lines stay as they are."
+        : "Draws both inputs together, as they are. Feed it into a Subtract to cut with both."}</div>`));
+    }
   } else if (n.type === "cloner") {
     const set = (patch, s) => scrubbed("set_params", { id: n.id, params: patch }, s);
     sec.appendChild(html(`<div class="note" style="margin-top:10px">Repeats its input. Drag the handles on the canvas to set the spacing.</div>`));

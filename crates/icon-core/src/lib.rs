@@ -117,6 +117,17 @@ impl Geom {
         }
     }
 
+    /// Corners of a straight-sided closed shape, before rounding.
+    fn sharp_corners(&self) -> Option<Vec<Pt>> {
+        match self {
+            Geom::Polygon { x, y, w, h, sides } => Some(Self::polygon_points(*x, *y, *w, *h, *sides)),
+            Geom::Path { points, closed: true } if points.len() > 2 && points.iter().all(|a| !a.has_in() && !a.has_out()) => {
+                Some(points.iter().map(|a| a.p()).collect())
+            }
+            _ => None,
+        }
+    }
+
     fn polygon_points(x: f64, y: f64, w: f64, h: f64, sides: u32) -> Vec<Pt> {
         let n = sides.max(3);
         let raw: Vec<Pt> = (0..n)
@@ -297,13 +308,15 @@ impl Part {
                 shape,
                 path: Path::rounded_rect(x, y, w, h, rx),
                 clean: Some(Element::Rect { x, y, w, h, rx }),
+                corners: Some(vec![pt(x, y), pt(x + w, y), pt(x + w, y + h), pt(x, y + h)]),
             }],
             Part::Circle { c, r } => vec![Piece {
                 shape,
                 path: Path::circle(c, r),
                 clean: Some(Element::Circle { cx: c.x, cy: c.y, r }),
+                corners: None,
             }],
-            Part::Path(ref p) => vec![Piece { shape, path: p.clone(), clean: None }],
+            Part::Path(ref p) => vec![Piece { shape, path: p.clone(), clean: None, corners: None }],
         }
     }
 }
@@ -315,6 +328,9 @@ struct Piece {
     path: Path,
     /// Untouched rect/circle, emitted as a plain element instead of a path.
     clean: Option<Element>,
+    /// For a closed straight-sided shape: its corners before rounding, so
+    /// an outline union can merge areas and round the result once.
+    corners: Option<Vec<Pt>>,
 }
 
 impl Piece {
@@ -328,7 +344,7 @@ impl Piece {
         } else {
             None
         };
-        Piece { shape: self.shape, path: self.path.affine(m), clean }
+        Piece { shape: self.shape, path: self.path.affine(m), clean, corners: self.corners.as_ref().map(|c| c.iter().map(|p| m.apply(*p)).collect()) }
     }
 
     fn element(&self) -> Element {
@@ -412,6 +428,9 @@ pub enum NodeKind {
         stub: f64,
         #[serde(default)]
         hollow: bool,
+        /// Union only: merge the shapes' areas and draw just the outline.
+        #[serde(default)]
+        outline: bool,
     },
     /// Repeats its input: "linear" (count copies, each moved by dx, dy),
     /// "grid" (cols × rows, dx and dy apart) or "radial" (count copies turned
@@ -473,7 +492,7 @@ impl NodeKind {
     }
 
     pub fn boolean(op: &str) -> NodeKind {
-        NodeKind::Boolean { op: op.into(), gap: DEFAULT_GAP, linked: true, sides: one_each(), stubs: true, stub: two(), hollow: false }
+        NodeKind::Boolean { op: op.into(), gap: DEFAULT_GAP, linked: true, sides: one_each(), stubs: true, stub: two(), hollow: false, outline: false }
     }
     pub fn subtract() -> NodeKind {
         NodeKind::boolean("subtract")
@@ -523,7 +542,7 @@ impl NodeKind {
                 face: if ["top", "left", "right"].contains(&face.as_str()) { face } else { "top".into() },
                 angle: angle.clamp(5.0, 60.0),
             },
-            NodeKind::Boolean { op, gap, linked, sides, stubs, stub, hollow } => {
+            NodeKind::Boolean { op, gap, linked, sides, stubs, stub, hollow, outline } => {
                 let q = |v: f64| ((v * 4.0).round() / 4.0).clamp(0.0, 8.0);
                 NodeKind::Boolean {
                     op: if op == "union" { op } else { "subtract".into() },
@@ -533,6 +552,7 @@ impl NodeKind {
                     stubs,
                     stub: q(stub),
                     hollow,
+                    outline,
                 }
             }
             k => k,
@@ -1404,7 +1424,16 @@ impl Project {
             return vec![];
         }
         match t {
-            Tree::Leaf { node, parts } => parts.iter().flat_map(|p| p.pieces(*node)).collect(),
+            Tree::Leaf { node, parts } => {
+                let mut pieces: Vec<Piece> = parts.iter().flat_map(|p| p.pieces(*node)).collect();
+                // Polygons and straight closed paths know their sharp corners too.
+                if let (1, Ok(NodeKind::Shape { geom })) = (pieces.len(), self.node(*node).map(|n| &n.kind)) {
+                    if pieces[0].corners.is_none() && pieces[0].path.closed {
+                        pieces[0].corners = geom.sharp_corners();
+                    }
+                }
+                pieces
+            }
             Tree::Op { kind: NodeKind::Group { .. }, children, .. } => {
                 children.iter().flatten().flat_map(|c| self.resolve(c, skip_hidden)).collect()
             }
@@ -1413,7 +1442,20 @@ impl Project {
                 let lower = parts.next().unwrap_or_default();
                 let upper = parts.next().unwrap_or_default();
                 match kind {
-                    NodeKind::Boolean { op, gap, linked, sides, stubs, stub, hollow } if op == "subtract" => {
+                    NodeKind::Boolean { op, outline: true, .. } if op == "union" => {
+                        let all: Vec<Piece> = lower.into_iter().chain(upper).collect();
+                        let (areas, lines): (Vec<Piece>, Vec<Piece>) = all.into_iter().partition(|p| p.path.closed);
+                        let shape = areas.first().map(|p| p.shape).unwrap_or(0);
+                        let rings: Vec<Vec<Pt>> = areas.iter().map(|p| p.corners.clone().unwrap_or_else(|| p.path.polygon())).collect();
+                        let mut out: Vec<Piece> = geom::union_outline(&rings)
+                            .into_iter()
+                            .map(|ring| Piece { shape, path: Path::rounded_polygon(&ring, self.settings.radius), clean: None, corners: Some(ring) })
+                            .collect();
+                        // Open strokes have no area: they stay as drawn.
+                        out.extend(lines);
+                        out
+                    }
+                    NodeKind::Boolean { op, gap, linked, sides, stubs, stub, hollow, .. } if op == "subtract" => {
                         let cutters: Vec<Seg> = upper.iter().flat_map(|p| p.path.segs.iter().copied()).collect();
                         let stroke = self.settings.stroke;
                         // A side with no gap joins: nothing is cut there.
@@ -1426,7 +1468,7 @@ impl Project {
                             .into_iter()
                             .flat_map(|p| match knockout_with(&p.path, &cutters, &cut) {
                                 None => vec![p],
-                                Some(parts) => parts.into_iter().map(|path| Piece { shape: p.shape, path, clean: None }).collect(),
+                                Some(parts) => parts.into_iter().map(|path| Piece { shape: p.shape, path, clean: None, corners: None }).collect(),
                             })
                             .collect();
                         out.extend(upper);
@@ -1465,7 +1507,7 @@ impl Project {
                             for p in copy {
                                 match knockout(&p.path, &cutters, clearance, &regions) {
                                     None => out.push(p.clone()),
-                                    Some(parts) => out.extend(parts.into_iter().map(|path| Piece { shape: p.shape, path, clean: None })),
+                                    Some(parts) => out.extend(parts.into_iter().map(|path| Piece { shape: p.shape, path, clean: None, corners: None })),
                                 }
                             }
                         }
@@ -1607,7 +1649,7 @@ impl Project {
             .assets
             .iter()
             .map(|a| {
-                let pieces: Vec<Piece> = a.paths.iter().flat_map(|d| parse_d(d)).map(|path| Piece { shape: 0, path, clean: None }).collect();
+                let pieces: Vec<Piece> = a.paths.iter().flat_map(|d| parse_d(d)).map(|path| Piece { shape: 0, path, clean: None, corners: None }).collect();
                 AssetView {
                     id: a.id,
                     name: a.name.clone(),

@@ -821,3 +821,53 @@ pub fn fmt(v: f64) -> String {
     let s = s.trim_end_matches('0').trim_end_matches('.');
     if s == "-0" { "0".into() } else { s.to_string() }
 }
+
+/// Union of polygon areas: the outline rings (outer edges and holes) of
+/// the merged shape, with duplicate and straight-through points dropped.
+pub fn union_outline(rings: &[Vec<Pt>]) -> Vec<Vec<Pt>> {
+    use geo::{BooleanOps, Coord, LineString, MultiPolygon, Polygon};
+    let poly = |r: &Vec<Pt>| Polygon::new(LineString::from(r.iter().map(|p| Coord { x: p.x, y: p.y }).collect::<Vec<_>>()), vec![]);
+    let mut acc = MultiPolygon::<f64>(vec![]);
+    for r in rings.iter().filter(|r| r.len() >= 3) {
+        acc = acc.union(&poly(r));
+    }
+    let mut out = vec![];
+    for p in &acc.0 {
+        for ls in std::iter::once(p.exterior()).chain(p.interiors()) {
+            let mut pts: Vec<Pt> = ls.0.iter().map(|c| pt(c.x, c.y)).collect();
+            if pts.len() > 1 && pts[0].dist(pts[pts.len() - 1]) < 1e-9 {
+                pts.pop();
+            }
+            let pts = tidy_ring(pts);
+            if pts.len() >= 3 {
+                out.push(pts);
+            }
+        }
+    }
+    out
+}
+
+/// Drops repeated points and points on a straight line between neighbours.
+fn tidy_ring(mut pts: Vec<Pt>) -> Vec<Pt> {
+    loop {
+        let n = pts.len();
+        if n < 3 {
+            return pts;
+        }
+        let drop = (0..n).find(|&i| {
+            let (a, p, b) = (pts[(i + n - 1) % n], pts[i], pts[(i + 1) % n]);
+            if p.dist(a) < 1e-6 {
+                return true;
+            }
+            let (u, v) = (p.sub(a), b.sub(p));
+            let cross = u.x * v.y - u.y * v.x;
+            cross.abs() < 1e-9 * (u.len() * v.len()).max(1e-12) && u.dot(v) > 0.0
+        });
+        match drop {
+            Some(i) => {
+                pts.remove(i);
+            }
+            None => return pts,
+        }
+    }
+}

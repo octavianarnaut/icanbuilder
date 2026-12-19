@@ -520,3 +520,23 @@ fn subtract_hollow_clears_the_inside_of_closed_cutters() {
     set_bool(&mut p, s, |k| if let NodeKind::Boolean { hollow, .. } = k { *hollow = true });
     assert_eq!(count(&p), 2);
 }
+
+#[test]
+fn union_as_outline_merges_areas_and_rounds_the_result() {
+    let (mut p, c) = one();
+    let body = p.add_shape(c, rect(6.0, 10.0, 12.0, 11.0)).unwrap();
+    let pts = [(12.0, 2.0), (3.0, 10.0), (21.0, 10.0)];
+    let roof = p
+        .add_shape(c, Geom::Path { points: pts.iter().map(|&(x, y)| Anchor { x, y, ix: 0.0, iy: 0.0, ox: 0.0, oy: 0.0 }).collect(), closed: true })
+        .unwrap();
+    let u = p.combine(&[body, roof], false).unwrap();
+    set_bool(&mut p, u, |k| if let NodeKind::Boolean { outline, .. } = k { *outline = true });
+    let pieces = p.resolve(&p.eval(u, 0).unwrap(), false);
+    assert_eq!(pieces.len(), 1, "one outline");
+    let ring = pieces[0].corners.clone().unwrap();
+    // Roof apex, two eaves, two inner corners where roof meets body, two feet.
+    assert_eq!(ring.len(), 7, "{ring:?}");
+    assert!(!ring.iter().any(|q| (q.y - 10.0).abs() < 1e-6 && q.x > 6.5 && q.x < 17.5), "no line across the middle");
+    let b = pieces[0].path.bbox();
+    assert!(b.x > 3.0 && b.x < 5.0 && (b.y + b.h - 21.0).abs() < 1e-6, "{b:?}");
+}
