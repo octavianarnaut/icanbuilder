@@ -124,6 +124,15 @@ impl App {
             }
             "move_shapes" => e(p.move_shapes(&ids("ids"), f("dx")?, f("dy")?))?,
             "set_box" => e(p.set_box(u("id")?, f("x")?, f("y")?, f("w")?, f("h")?))?,
+            "transform" => {
+                let v: Vec<f64> = a["m"].as_array().ok_or("missing m")?.iter().filter_map(|x| x.as_f64()).collect();
+                if v.len() != 6 {
+                    return Err("m needs 6 numbers".into());
+                }
+                let m = icon_core_affine(&v);
+                e(p.transform(&ids("ids"), m))?;
+            }
+            "swap_shape" => e(p.swap_shape(u("id")?, a["shape"].as_str().unwrap_or("rect"), a["asset"].as_u64().map(|x| x as u32)))?,
             "set_hidden" => p.set_hidden(u("id")?, a["hidden"].as_bool().unwrap_or(false)),
             "reorder" => e(p.reorder(u("id")?, a["top"].as_bool().unwrap_or(true)))?,
             // assets
@@ -148,4 +157,8 @@ impl App {
         }
         Ok(json!({"ret": ret, "view": self.view()}))
     }
+}
+
+fn icon_core_affine(v: &[f64]) -> crate::geom::Affine {
+    crate::geom::Affine { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] }
 }

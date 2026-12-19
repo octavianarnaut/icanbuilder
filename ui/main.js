@@ -125,13 +125,24 @@ const parentOf = (id) => P.edges.find((x) => x.from === id)?.to;
 function chainOf(id) { const out = [id]; let p; while ((p = parentOf(out[out.length - 1])) !== undefined) out.push(p); return out; }
 // What a click on a shape picks: the outermost group around it (inside the
 // entered group, if the shape is in it), else the shape itself.
+// A click picks the whole composition (the top node over the shape); once
+// you've stepped into a node, it picks the part right under that node.
 function pickTarget(leaf, sc = scope) {
-  let chain = chainOf(leaf);
+  const chain = chainOf(leaf);
   const i = sc == null ? -1 : chain.indexOf(sc);
-  if (i >= 0) chain = chain.slice(0, i);
-  let t = leaf;
-  chain.forEach((id) => { if (node(id)?.type === "group") t = id; });
-  return t;
+  if (i > 0) return chain[i - 1];
+  if (i === 0) return leaf;
+  return chain[chain.length - 1];
+}
+// ⌘-click: one level further down toward the shape under the pointer.
+function deeperTarget(leaf) {
+  const chain = chainOf(leaf);
+  for (const s of sel) {
+    const i = chain.indexOf(s);
+    if (i > 0) return chain[i - 1];
+    if (i === 0) return leaf;
+  }
+  return pickTarget(leaf);
 }
 // Members of closed groups are folded away in the node editor.
 function foldedNodes() {
@@ -188,7 +199,7 @@ function findLayer(list, id) {
 // ---------- render all ----------
 
 function renderAll() {
-  if (scope != null && node(scope)?.type !== "group") scope = null;
+  if (scope != null && (!node(scope) || isLeaf(node(scope)))) scope = null;
   if (active && !canvas(active)) { active = null; canvasSel = false; }
   if (!active && P.canvases.length) active = P.canvases[0].id;
   sel = sel.filter((id) => node(id) && node(id).canvas === active);
@@ -361,19 +372,26 @@ function drawOverlay() {
     return;
   }
   el("rect", { class: "box", x: r.x + 0.5, y: r.y + 0.5, width: r.w, height: r.h }, ov);
-  if (!single) return;
-  const lb = c.boxes.find((x) => x.node === single.id);
-  if (!lb) return;
   const hs = 7;
   const pts = { nw: [0, 0], n: [0.5, 0], ne: [1, 0], e: [1, 0.5], se: [1, 1], s: [0.5, 1], sw: [0, 1], w: [0, 0.5] };
-  const lock = single.type === "instance";
+  const lock = [...leavesUnder(sel)].some((id) => node(id)?.type === "instance");
+  // Just outside each corner the pointer turns: drag there to rotate.
+  if (!lock) {
+    for (const [k, [fx, fy]] of Object.entries(pts)) {
+      if (k.length === 1) continue;
+      const cx = r.x + fx * r.w + (fx ? 7 : -7), cy = r.y + fy * r.h + (fy ? 7 : -7);
+      const z = el("circle", { class: "rotzone", cx, cy, r: 11 }, ov);
+      z.style.cursor = ROTATE_CURSOR;
+      z.addEventListener("pointerdown", (e) => startXf(e, "rotate", b));
+    }
+  }
   for (const [k, [fx, fy]] of Object.entries(pts)) {
     if (k.length === 1 && (lock || r.w < 40 || r.h < 40)) continue;
     const h = el("rect", { class: "handle", x: r.x + fx * r.w - hs / 2 + 0.5, y: r.y + fy * r.h - hs / 2 + 0.5, width: hs, height: hs }, ov);
     h.style.cursor = { n: "ns-resize", s: "ns-resize", e: "ew-resize", w: "ew-resize", nw: "nwse-resize", se: "nwse-resize", ne: "nesw-resize", sw: "nesw-resize" }[k];
-    h.addEventListener("pointerdown", (e) => startResize(e, k, single, lb));
+    h.addEventListener("pointerdown", (e) => startXf(e, k, b, lock));
   }
-  const t = `${fmt(b.w)} × ${fmt(b.h)}`;
+  const t = drag?.kind === "xf" && drag.handle === "rotate" ? `${fmt(drag.deg ?? 0)}°` : `${fmt(b.w)} × ${fmt(b.h)}`;
   const tw = t.length * 5.6 + 10;
   el("rect", { class: "size", x: r.x + r.w / 2 - tw / 2, y: r.y + r.h + 6, width: tw, height: 16, rx: 3 }, ov);
   el("text", { class: "size-t", x: r.x + r.w / 2, y: r.y + r.h + 14 }, ov).textContent = t;
@@ -592,6 +610,12 @@ board.addEventListener("pointerdown", async (e) => {
   }
   if (e.button !== 0) return;
   if (e.target.closest("#toolbar, #toast")) return;
+  if (zoomKey) {
+    // Z: click zooms in there; Z+⌥ zooms out.
+    e.preventDefault();
+    zoomAt(view.z * (e.altKey ? 0.5 : 2), e.clientX, e.clientY);
+    return;
+  }
   const w = toWorld(e.clientX, e.clientY);
   const cv = canvasAt(w);
 
@@ -646,10 +670,11 @@ board.addEventListener("pointerdown", async (e) => {
   }
   const leaf = +g.dataset.id;
   if (scope != null && !chainOf(leaf).includes(scope)) scope = null;
-  const target = pickTarget(leaf);
+  const deep = (e.metaKey || e.ctrlKey) && !e.shiftKey;
+  const target = deep ? deeperTarget(leaf) : pickTarget(leaf);
   const covered = [...leavesUnder(sel)].includes(leaf);
   if (e.shiftKey) sel = sel.includes(target) ? sel.filter((x) => x !== target) : [...sel, target];
-  else if (!covered) sel = [target];
+  else if (deep || !covered) sel = [target];
   selEdge = null;
   renderAll();
   if (!sel.length) return;
@@ -675,6 +700,8 @@ board.addEventListener("pointermove", (e) => {
       drag.ax = drag.tx; drag.ay = drag.ty;
       push(drag, "move_shapes", { ids: sel, dx, dy }, true);
     }
+  } else if (drag.kind === "xf") {
+    xfMove(drag, e);
   } else if (drag.kind === "resize") {
     const box = resizeBox(drag, e);
     const k = `${box.x},${box.y},${box.w},${box.h}`;
@@ -760,6 +787,59 @@ async function push(d, cmd, args) {
   }
 }
 
+// Resize and rotate whatever is selected (shapes or whole compositions):
+// the map goes down to the shapes underneath, so everything stays editable.
+const ROTATE_CURSOR = `url("data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><g fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M6 15a7 7 0 0 1 9-9" stroke="#fff" stroke-width="4"/><path d="M13 3l3 3-3 3M3 13l3 3 3-3" stroke="#fff" stroke-width="4"/><path d="M6 15a7 7 0 0 1 9-9" stroke="#000" stroke-width="1.6"/><path d="M13 3l3 3-3 3M3 13l3 3 3-3" stroke="#000" stroke-width="1.6"/></g></svg>')}") 12 12, crosshair`;
+const IDENT = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+const mul = (m, n) => ({ a: m.a * n.a + m.c * n.b, b: m.b * n.a + m.d * n.b, c: m.a * n.c + m.c * n.d, d: m.b * n.c + m.d * n.d, e: m.a * n.e + m.c * n.f + m.e, f: m.b * n.e + m.d * n.f + m.f });
+function inv(m) {
+  const det = m.a * m.d - m.b * m.c;
+  const a = m.d / det, b = -m.b / det, c = -m.c / det, d = m.a / det;
+  return { a, b, c, d, e: -(a * m.e + c * m.f), f: -(b * m.e + d * m.f) };
+}
+const sameM = (m, n) => ["a", "b", "c", "d", "e", "f"].every((k) => Math.abs(m[k] - n[k]) < 1e-9);
+
+function startXf(e, handle, b0, lock = false) {
+  e.stopPropagation(); e.preventDefault();
+  area = "board";
+  const c = canvas();
+  const w = toWorld(e.clientX, e.clientY);
+  drag = { kind: "xf", handle, ids: [...sel], b0: { ...b0 }, lock, sx: e.clientX, sy: e.clientY, first: true, want: IDENT, applied: IDENT,
+    center: { x: b0.x + b0.w / 2, y: b0.y + b0.h / 2 }, a0: Math.atan2(w.y - c.y - (b0.y + b0.h / 2), w.x - c.x - (b0.x + b0.w / 2)) };
+  board.setPointerCapture(e.pointerId);
+}
+
+function xfMove(d, e) {
+  const c = canvas();
+  if (!c) return;
+  if (d.handle === "rotate") {
+    const w = toWorld(e.clientX, e.clientY);
+    let deg = ((Math.atan2(w.y - c.y - d.center.y, w.x - c.x - d.center.x) - d.a0) * 180) / Math.PI;
+    deg = ((deg + 540) % 360) - 180;
+    deg = e.shiftKey ? Math.round(deg / 15) * 15 : Math.round(deg);
+    d.deg = deg;
+    const r = (deg * Math.PI) / 180, cs = Math.cos(r), sn = Math.sin(r), p = d.center;
+    d.want = { a: cs, b: sn, c: -sn, d: cs, e: p.x - cs * p.x + sn * p.y, f: p.y - sn * p.x - cs * p.y };
+  } else {
+    const box = resizeBox(d, e);
+    const { b0 } = d;
+    const sx = b0.w > 1e-9 ? box.w / b0.w : 1, sy = b0.h > 1e-9 ? box.h / b0.h : 1;
+    d.want = { a: sx, b: 0, c: 0, d: sy, e: box.x - b0.x * sx, f: box.y - b0.y * sy };
+  }
+  pushXf(d);
+}
+
+async function pushXf(d) {
+  if (d.busy) return;
+  while (!sameM(d.want, d.applied)) {
+    const T = d.want, m = mul(T, inv(d.applied));
+    d.busy = true;
+    try { await api("transform", { ids: d.ids, m: [m.a, m.b, m.c, m.d, m.e, m.f], merge: !d.first }); d.first = false; d.applied = T; } catch { d.busy = false; return; }
+    d.busy = false;
+    renderBoard(); renderInspector();
+  }
+}
+
 function startResize(e, handle, n, lb) {
   e.stopPropagation(); e.preventDefault();
   area = "board";
@@ -778,19 +858,29 @@ function resizeBox(d, e) {
   const { b0, handle } = d;
   const dx = (e.clientX - d.sx) / view.z, dy = (e.clientY - d.sy) / view.z;
   let x0 = b0.x, y0 = b0.y, x1 = b0.x + b0.w, y1 = b0.y + b0.h;
-  if (handle.includes("w")) x0 = snap(x0 + dx, e);
-  if (handle.includes("e")) x1 = snap(x1 + dx, e);
-  if (handle.includes("n")) y0 = snap(y0 + dy, e);
-  if (handle.includes("s")) y1 = snap(y1 + dy, e);
+  const cx = b0.x + b0.w / 2, cy = b0.y + b0.h / 2;
+  // ⌥ scales from the center: the opposite side mirrors the dragged one.
+  const alt = e.altKey;
+  if (handle.includes("w")) { x0 = snap(x0 + dx, e); if (alt) x1 = 2 * cx - x0; }
+  if (handle.includes("e")) { x1 = snap(x1 + dx, e); if (alt) x0 = 2 * cx - x1; }
+  if (handle.includes("n")) { y0 = snap(y0 + dy, e); if (alt) y1 = 2 * cy - y0; }
+  if (handle.includes("s")) { y1 = snap(y1 + dy, e); if (alt) y0 = 2 * cy - y1; }
   if (x1 < x0) [x0, x1] = [x1, x0];
   if (y1 < y0) [y0, y1] = [y1, y0];
   let w = x1 - x0, h = y1 - y0;
+  const MIN = 0.25;
+  if (b0.w > 0 && w < MIN) { w = MIN; if (alt) x0 = cx - w / 2; else if (handle.includes("w")) x0 = b0.x + b0.w - w; }
+  if (b0.h > 0 && h < MIN) { h = MIN; if (alt) y0 = cy - h / 2; else if (handle.includes("n")) y0 = b0.y + b0.h - h; }
+  x1 = x0 + w; y1 = y0 + h;
   if ((d.lock || e.shiftKey) && b0.w > 0 && b0.h > 0) {
     const ratio = b0.w / b0.h;
     const horiz = handle === "e" || handle === "w", vert = handle === "n" || handle === "s";
     if (horiz || (!vert && w / b0.w >= h / b0.h)) h = w / ratio; else w = h * ratio;
-    if (horiz) y0 = b0.y + b0.h / 2 - h / 2; else if (handle.includes("n")) y0 = y1 - h;
-    if (vert) x0 = b0.x + b0.w / 2 - w / 2; else if (handle.includes("w")) x0 = x1 - w;
+    if (alt) { x0 = cx - w / 2; y0 = cy - h / 2; }
+    else {
+      if (horiz) y0 = b0.y + b0.h / 2 - h / 2; else if (handle.includes("n")) y0 = y1 - h;
+      if (vert) x0 = b0.x + b0.w / 2 - w / 2; else if (handle.includes("w")) x0 = x1 - w;
+    }
   }
   return { x: x0, y: y0, w, h };
 }
@@ -836,11 +926,17 @@ board.addEventListener("pointerup", endDrag);
 board.addEventListener("pointercancel", endDrag);
 
 let lastDown = null;
+let zoomKey = false;
+function setZoomKey(on, out = false) {
+  zoomKey = on;
+  board.classList.toggle("zoom-in", on && !out);
+  board.classList.toggle("zoom-out", on && out);
+}
 function boardDoubleClick(g) {
   const leaf = +g.dataset.id;
-  const t = pickTarget(leaf);
-  if (node(t)?.type === "group") {
-    // Enter the group: clicks now pick what's inside it.
+  const t = sel.length === 1 && chainOf(leaf).includes(sel[0]) ? sel[0] : pickTarget(leaf);
+  if (t !== leaf && node(t) && !isLeaf(node(t))) {
+    // Step in: clicks now pick what's inside it.
     scope = t;
     sel = [pickTarget(leaf)];
     renderAll();
@@ -863,7 +959,7 @@ board.addEventListener("contextmenu", (e) => {
     if (![...leavesUnder(sel)].includes(leaf)) sel = [pickTarget(leaf)];
     canvasSel = false;
     renderAll();
-    return selectionMenu(e);
+    return selectionMenu(e, leaf);
   }
   if (cv) { selectCanvas(cv.id, true); return canvasMenu(e, cv); }
   showMenu(e.clientX, e.clientY, [
@@ -894,10 +990,28 @@ function modifierItems() {
   ];
 }
 
-function selectionMenu(e) {
+// Swap a source shape for another primitive or an asset; its wiring stays.
+function swapItems(leaf) {
+  const n = node(leaf);
+  if (!n || !isLeaf(n)) return [];
+  return [{ label: `Swap shape…`, action: () => swapMenu(n) }];
+}
+function swapMenu(n) {
+  const at = lastMenuAt;
+  const prims = [["rect", "Rectangle"], ["ellipse", "Ellipse"], ["polygon", "Triangle"], ["line", "Line"]];
+  const items = [{ head: `Swap “${esc(n.name)}” for` }, ...prims.map(([k, l]) => ({ label: l, action: () => run("swap_shape", { id: n.id, shape: k }) }))];
+  if (P.assets.length) {
+    items.push({ sep: true }, { head: "Assets" });
+    for (const a of P.assets) items.push({ label: esc(a.name), action: () => run("swap_shape", { id: n.id, asset: a.id }) });
+  }
+  showMenu(at.x, at.y, items);
+}
+
+function selectionMenu(e, leaf) {
   const roots = rootsOf(sel);
   const one = sel.length === 1 ? node(sel[0]) : null;
   const items = [];
+  if (leaf != null) { const sw = swapItems(leaf); if (sw.length) items.push(...sw, { sep: true }); }
   if (roots.length >= 2) {
     items.push({ label: "Boolean", kb: "⌥⌘B", action: () => combine("subtract") });
     items.push({ sep: true });
@@ -1583,6 +1697,21 @@ graph.addEventListener("pointerup", async (e) => {
     const target = t ? { to: +t.dataset.node, port: +t.dataset.port } : null;
     const old = d.detached ? P.edges.find((x) => x.id === d.detached) : null;
     if (old && target && old.to === target.to && old.port === target.port) { drawWires(); return; }
+    if (!target && !t && !document.elementFromPoint(e.clientX, e.clientY)?.closest(".gn")) {
+      // Dropped on empty space: pick a node to create there, already wired.
+      if (old) await api("disconnect", { edge: old.id });
+      const at = toWorldG(e.clientX, e.clientY);
+      const from = d.from;
+      const add = async (t) => {
+        const id = await api("add_op", { canvas: node(from)?.canvas ?? active, kind: t.kind, ...t.extra, x: Math.round(at.x), y: Math.round(at.y - 30), merge: !!old });
+        await api("connect", { from, to: id, port: 0, merge: true });
+        sel = [id]; selEdge = null; area = "nodes";
+        renderAll();
+      };
+      showMenu(e.clientX, e.clientY, [{ head: "Add node" }, ...NODE_TYPES.map((t) => ({ label: t.name, action: () => add(t) }))]);
+      renderAll();
+      return;
+    }
     if (old && !target) { await run("disconnect", { edge: old.id }); return; }
     if (target) {
       try {
@@ -1631,6 +1760,7 @@ graph.addEventListener("contextmenu", (e) => {
     items.push({ label: "Boolean", action: () => combine("subtract") });
     items.push({ sep: true });
   }
+  if (isLeaf(n) && sel.length === 1) items.push(...swapItems(n.id), { sep: true });
   items.push(...modifierItems());
   items.push({ label: "Save as asset", action: () => saveAsset(n.id) });
   items.push({ label: "Rename", action: () => renameNode(n) });
@@ -1988,7 +2118,9 @@ function download(name, text) {
 
 const menu = $("menu");
 function closeMenu() { menu.hidden = true; menu.replaceChildren(); }
+let lastMenuAt = { x: 0, y: 0 };
 function showMenu(x, y, items) {
+  lastMenuAt = { x, y };
   menu.replaceChildren();
   for (const it of items) {
     if (it.sep) { menu.appendChild(document.createElement("hr")); continue; }
@@ -2153,6 +2285,8 @@ window.addEventListener("keydown", async (e) => {
   const k = e.key.toLowerCase();
   if (!$("files").hidden) { if (e.key === "Escape") closeFiles(); return; }
   if (e.code === "Space") { e.preventDefault(); if (!space) { space = true; board.classList.add("space"); } return; }
+  if (e.code === "KeyZ" && !mod) { e.preventDefault(); setZoomKey(true, e.altKey); return; }
+  if (e.key === "Alt" && zoomKey) setZoomKey(true, true);
   if (mod && k === "z") { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
   if (mod && k === "y") { e.preventDefault(); redo(); return; }
   if (mod && k === "o") { e.preventDefault(); openFiles(); return; }
@@ -2173,7 +2307,7 @@ window.addEventListener("keydown", async (e) => {
   }
   if (e.key === "Escape") {
     closeMenu();
-    if (scope != null) { sel = [scope]; scope = null; } else { sel = []; selEdge = null; canvasSel = false; }
+    if (scope != null) { sel = [scope]; scope = chainOf(scope)[1] ?? null; } else { sel = []; selEdge = null; canvasSel = false; }
     setTool("move"); renderAll(); return;
   }
   if (!mod && !e.altKey) {
@@ -2213,8 +2347,12 @@ window.addEventListener("keydown", async (e) => {
   if (mod && e.shiftKey && k === "h") { e.preventDefault(); toggleHidden(); }
 });
 const releaseSpace = () => { space = false; board.classList.remove("space"); };
-window.addEventListener("keyup", (e) => { if (e.code === "Space") releaseSpace(); });
-window.addEventListener("blur", releaseSpace);
+window.addEventListener("keyup", (e) => {
+  if (e.code === "Space") releaseSpace();
+  if (e.code === "KeyZ") setZoomKey(false);
+  if (e.key === "Alt" && zoomKey) setZoomKey(true, false);
+});
+window.addEventListener("blur", () => { releaseSpace(); setZoomKey(false); });
 
 // ---------- start ----------
 

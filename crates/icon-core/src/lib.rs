@@ -102,7 +102,14 @@ pub enum Geom {
     Line { x1: f64, y1: f64, x2: f64, y2: f64 },
     /// Regular polygon (3 sides = triangle) stretched to fill its box, point up.
     Polygon { x: f64, y: f64, w: f64, h: f64, sides: u32 },
-    Path { points: Vec<Anchor>, closed: bool },
+    /// `round`: a closed straight path takes the family corner radius, like
+    /// the rectangle or polygon it was turned from.
+    Path {
+        points: Vec<Anchor>,
+        closed: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        round: bool,
+    },
 }
 
 impl Geom {
@@ -121,7 +128,7 @@ impl Geom {
     fn sharp_corners(&self) -> Option<Vec<Pt>> {
         match self {
             Geom::Polygon { x, y, w, h, sides } => Some(Self::polygon_points(*x, *y, *w, *h, *sides)),
-            Geom::Path { points, closed: true } if points.len() > 2 && points.iter().all(|a| !a.has_in() && !a.has_out()) => {
+            Geom::Path { points, closed: true, .. } if points.len() > 2 && points.iter().all(|a| !a.has_in() && !a.has_out()) => {
                 Some(points.iter().map(|a| a.p()).collect())
             }
             _ => None,
@@ -157,9 +164,12 @@ impl Geom {
             Geom::Polygon { x, y, w, h, sides } => {
                 vec![Part::Path(Path::rounded_polygon(&Self::polygon_points(x, y, w, h, sides), radius))]
             }
-            Geom::Path { ref points, closed } => {
+            Geom::Path { ref points, closed, round } => {
                 if points.len() < 2 {
                     return vec![];
+                }
+                if round && closed && points.len() > 2 && points.iter().all(|a| !a.has_in() && !a.has_out()) {
+                    return vec![Part::Path(Path::rounded_polygon(&points.iter().map(|a| a.p()).collect::<Vec<_>>(), radius))];
                 }
                 let seg = |a: &Anchor, b: &Anchor| {
                     if a.has_out() || b.has_in() {
@@ -211,6 +221,63 @@ impl Geom {
             Geom::Path { points, .. } => points.iter_mut().for_each(|a| {
                 a.x += dx;
                 a.y += dy;
+            }),
+        }
+    }
+
+    /// Applies a map to the shape. Rectangles, ellipses and polygons stay
+    /// what they are while the map keeps their sides upright; otherwise they
+    /// turn into paths with the same outline.
+    pub fn affine(&mut self, m: &Affine) {
+        let b = self.bbox();
+        let mapped_box = || {
+            let (p, q) = (m.apply(pt(b.x, b.y)), m.apply(pt(b.x + b.w, b.y + b.h)));
+            Bbox { x: p.x.min(q.x), y: p.y.min(q.y), w: (q.x - p.x).abs(), h: (q.y - p.y).abs() }
+        };
+        let quarter = m.a.abs() < 1e-9 && m.d.abs() < 1e-9;
+        let anchor = |p: Pt| Anchor { x: p.x, y: p.y, ix: 0.0, iy: 0.0, ox: 0.0, oy: 0.0 };
+        match self {
+            Geom::Rect { .. } | Geom::Ellipse { .. } if m.is_axis_aligned() => self.fit(mapped_box()),
+            Geom::Polygon { .. } if m.is_axis_aligned() && m.a > 0.0 && m.d > 0.0 => self.fit(mapped_box()),
+            Geom::Rect { x, y, w, h } | Geom::Ellipse { x, y, w, h } if quarter => {
+                // A quarter turn swaps width and height.
+                let (p, q) = (m.apply(pt(*x, *y)), m.apply(pt(*x + *w, *y + *h)));
+                (*x, *y, *w, *h) = (p.x.min(q.x), p.y.min(q.y), (q.x - p.x).abs(), (q.y - p.y).abs());
+            }
+            Geom::Rect { x, y, w, h } => {
+                let pts = [pt(*x, *y), pt(*x + *w, *y), pt(*x + *w, *y + *h), pt(*x, *y + *h)];
+                *self = Geom::Path { points: pts.iter().map(|p| anchor(m.apply(*p))).collect(), closed: true, round: true };
+            }
+            Geom::Polygon { x, y, w, h, sides } => {
+                let pts = Self::polygon_points(*x, *y, *w, *h, *sides);
+                *self = Geom::Path { points: pts.iter().map(|p| anchor(m.apply(*p))).collect(), closed: true, round: true };
+            }
+            Geom::Ellipse { x, y, w, h } => {
+                let (rx, ry) = (*w / 2.0, *h / 2.0);
+                let c = pt(*x + rx, *y + ry);
+                let k = 0.552_284_749_8;
+                let quad = |px: f64, py: f64, tx: f64, ty: f64| {
+                    let p = m.apply(pt(c.x + px, c.y + py));
+                    let (vx, vy) = m.vec(tx, ty);
+                    Anchor { x: p.x, y: p.y, ix: -vx, iy: -vy, ox: vx, oy: vy }
+                };
+                let points = vec![
+                    quad(rx, 0.0, 0.0, k * ry),
+                    quad(0.0, ry, -k * rx, 0.0),
+                    quad(-rx, 0.0, 0.0, -k * ry),
+                    quad(0.0, -ry, k * rx, 0.0),
+                ];
+                *self = Geom::Path { points, closed: true, round: false };
+            }
+            Geom::Line { x1, y1, x2, y2 } => {
+                let (p, q) = (m.apply(pt(*x1, *y1)), m.apply(pt(*x2, *y2)));
+                (*x1, *y1, *x2, *y2) = (p.x, p.y, q.x, q.y);
+            }
+            Geom::Path { points, .. } => points.iter_mut().for_each(|a| {
+                let p = m.apply(a.p());
+                let (ix, iy) = m.vec(a.ix, a.iy);
+                let (ox, oy) = m.vec(a.ox, a.oy);
+                *a = Anchor { x: p.x, y: p.y, ix, iy, ox, oy };
             }),
         }
     }
@@ -1341,6 +1408,150 @@ impl Project {
         Ok(())
     }
 
+    /// Applies a map to whatever the nodes draw, by passing it down to the
+    /// shapes and settings underneath, so everything stays editable.
+    pub fn transform(&mut self, ids: &[u32], m: Affine) -> Result<(), Error> {
+        // A node inside another one being transformed moves with it already.
+        let mut tops: Vec<u32> = vec![];
+        for id in ids {
+            let others: Vec<u32> = ids.iter().copied().filter(|o| o != id).collect();
+            if !self.subtree(&others).contains(id) && !tops.contains(id) {
+                tops.push(*id);
+            }
+        }
+        let mut done = BTreeSet::new();
+        for id in tops {
+            self.push_map(id, m, &mut done)?;
+        }
+        Ok(())
+    }
+
+    fn push_map(&mut self, id: u32, m: Affine, done: &mut BTreeSet<u32>) -> Result<(), Error> {
+        if !done.insert(id) {
+            return Ok(());
+        }
+        let inputs: Vec<u32> = self.edges.iter().filter(|e| e.to == id).map(|e| e.from).collect();
+        let size = self.settings.size;
+        let assets = self.assets.clone();
+        let kind = self.node(id)?.kind.clone();
+        match kind {
+            NodeKind::Shape { mut geom } => {
+                geom.affine(&m);
+                self.node_mut(id)?.kind = NodeKind::Shape { geom: geom.clean() };
+            }
+            NodeKind::Instance { asset, left, top, scale } => {
+                // Assets only move and scale evenly.
+                let a = assets.iter().find(|a| a.id == asset).ok_or(Error::NoAsset(asset))?;
+                let (w, h) = (a.w * scale, a.h * scale);
+                let c = m.apply(pt(left + w / 2.0, top + h / 2.0));
+                let k = (m.a * m.d - m.b * m.c).abs().sqrt();
+                let s = (scale * k).max(MIN_SIDE / a.w.max(a.h).max(1e-9));
+                let r = |v: f64| (v * 1000.0).round() / 1000.0;
+                self.node_mut(id)?.kind = NodeKind::Instance { asset, left: r(c.x - a.w * s / 2.0), top: r(c.y - a.h * s / 2.0), scale: s };
+            }
+            NodeKind::Isometric { face, angle } => {
+                // Find the map M for the input with iso(M x) = m(iso(x)), then
+                // shift it so the face lands where it should after the input's
+                // box has changed.
+                let Some(&input) = inputs.first() else { return Ok(()) };
+                let b0 = self.bbox_of(input);
+                if b0.is_empty() {
+                    return self.push_map(input, m, done);
+                }
+                let i0 = iso_map(&face, angle, b0);
+                let inner = i0.inverse().map_or(m, |inv| inv.after(&m.after(&i0)));
+                self.push_map(input, inner, done)?;
+                let b1 = self.bbox_of(input);
+                let i1 = iso_map(&face, angle, b1);
+                let (p, q) = (i0.apply(pt(0.0, 0.0)), i1.apply(pt(0.0, 0.0)));
+                if (p.x - q.x).abs() > 1e-9 || (p.y - q.y).abs() > 1e-9 {
+                    let mut again = BTreeSet::new();
+                    self.push_map(input, Affine::translate(p.x - q.x, p.y - q.y), &mut again)?;
+                }
+                return Ok(());
+            }
+            NodeKind::Cloner { .. } | NodeKind::Symmetry { .. } => {
+                let r = |v: f64| (v * 1000.0).round() / 1000.0;
+                let n = self.node_mut(id)?;
+                match &mut n.kind {
+                    NodeKind::Cloner { mode, dx, dy, cx, cy, .. } => {
+                        let (vx, vy) = if mode == "grid" { (*dx * m.a.hypot(m.b), *dy * m.c.hypot(m.d)) } else { m.vec(*dx, *dy) };
+                        let c = m.apply(pt(*cx, *cy));
+                        (*dx, *dy, *cx, *cy) = (r(vx), r(vy), r(c.x), r(c.y));
+                    }
+                    NodeKind::Symmetry { around, cx, cy, .. } if around != "shape" => {
+                        if around == "canvas" {
+                            (*cx, *cy) = (size / 2.0, size / 2.0);
+                        }
+                        let c = m.apply(pt(*cx, *cy));
+                        if around == "canvas" && (c.x - size / 2.0).abs() < 1e-9 && (c.y - size / 2.0).abs() < 1e-9 {
+                            // Still on the canvas center.
+                        } else {
+                            *around = "point".into();
+                            (*cx, *cy) = (r(c.x), r(c.y));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        let kids: Vec<u32> = if self.node(id)?.kind.is_group() { self.inputs_of(id) } else { inputs };
+        for k in kids {
+            self.push_map(k, m, done)?;
+        }
+        Ok(())
+    }
+
+    /// The box of what a node draws.
+    fn bbox_of(&self, id: u32) -> Bbox {
+        let mut b = Bbox::empty();
+        if let Some(t) = self.eval(id, 0) {
+            self.resolve(&t, false).iter().for_each(|p| b.union(p.path.bbox()));
+        }
+        b
+    }
+
+    /// Puts a different shape (or an asset) in place of a drawn one, sized
+    /// to its box. Its wiring stays as it was.
+    pub fn swap_shape(&mut self, id: u32, shape: &str, asset: Option<u32>) -> Result<(), Error> {
+        let n = self.node(id)?.clone();
+        let old_box = match &n.kind {
+            NodeKind::Shape { .. } | NodeKind::Instance { .. } => self.bbox_of(id),
+            _ => return Err(Error::NotAShape(id)),
+        };
+        let b = if old_box.is_empty() { Bbox { x: 6.0, y: 6.0, w: 12.0, h: 12.0 } } else { old_box };
+        let old_name = match &n.kind {
+            NodeKind::Shape { geom } => geom.kind_name().to_string(),
+            NodeKind::Instance { asset, .. } => self.asset(*asset).map(|a| a.name.clone()).unwrap_or_default(),
+            _ => String::new(),
+        };
+        let (kind, base) = if let Some(aid) = asset {
+            let a = self.asset(aid)?.clone();
+            let s = (b.w / a.w.max(1e-9)).min(b.h / a.h.max(1e-9));
+            let (w, h) = (a.w * s, a.h * s);
+            (NodeKind::Instance { asset: aid, left: b.x + (b.w - w) / 2.0, top: b.y + (b.h - h) / 2.0, scale: s }, a.name.clone())
+        } else {
+            let (x, y, w, h) = (b.x, b.y, b.w.max(MIN_SIDE), b.h.max(MIN_SIDE));
+            let geom = match shape {
+                "ellipse" => Geom::Ellipse { x, y, w, h },
+                "polygon" | "triangle" => Geom::Polygon { x, y, w, h, sides: 3 },
+                "line" => Geom::Line { x1: b.x, y1: b.y + b.h, x2: b.x + b.w, y2: b.y },
+                _ => Geom::Rect { x, y, w, h },
+            }
+            .clean();
+            let base = geom.kind_name().to_string();
+            (NodeKind::Shape { geom }, base)
+        };
+        // Names that only said what the old shape was follow the new one.
+        let keep_name = !n.name.starts_with(&old_name) || old_name.is_empty();
+        let name = if keep_name { n.name.clone() } else { Self::unique(&base, self.nodes.iter().filter(|o| o.canvas == n.canvas && o.id != id).map(|o| o.name.clone())) };
+        let node = self.node_mut(id)?;
+        node.kind = kind;
+        node.name = name;
+        Ok(())
+    }
+
     pub fn set_hidden(&mut self, node: u32, hidden: bool) {
         if hidden {
             self.hidden.insert(node);
@@ -1530,30 +1741,7 @@ impl Project {
                         if b.is_empty() {
                             return lower;
                         }
-                        // Every cube edge projects to the same length `s`: the
-                        // receding edges run at ±angle, the upright ones straight down.
-                        // Side faces are placed so that, from the same square as
-                        // the top face, the three faces close into a cube.
-                        let th = angle.to_radians();
-                        let (a, t) = (0.5, th.tan());
-                        let s = a / th.cos();
-                        let (w, h) = (b.w, b.h);
-                        let mut m = match face.as_str() {
-                            "left" => Affine::linear_about(b.center(), a, t * a, 0.0, s),
-                            "right" => Affine::linear_about(b.center(), a, -t * a, 0.0, s),
-                            _ => Affine::linear_about(b.center(), a, t * a, -a, t * a),
-                        };
-                        match face.as_str() {
-                            "left" => {
-                                m.e += -a * w / 2.0;
-                                m.f += t * a * w / 2.0 + s * h / 2.0;
-                            }
-                            "right" => {
-                                m.e += a * w / 2.0;
-                                m.f += t * a * w / 2.0 + s * h / 2.0;
-                            }
-                            _ => {}
-                        }
+                        let m = iso_map(face, *angle, b);
                         lower.iter().map(|p| p.mapped(&m)).collect()
                     }
                     NodeKind::Cloner { occlude, gap, reverse, .. } => {
@@ -1742,3 +1930,31 @@ impl Project {
 
 #[cfg(test)]
 mod tests;
+
+/// Lays a box's drawing onto one face of an isometric cube. Every cube edge
+/// projects to the same length: the receding edges run at ±angle, the upright
+/// ones straight down. Side faces are placed so that, from the same square as
+/// the top face, the three faces close into a cube.
+fn iso_map(face: &str, angle: f64, b: Bbox) -> Affine {
+    let th = angle.to_radians();
+    let (a, t) = (0.5, th.tan());
+    let s = a / th.cos();
+    let (w, h) = (b.w, b.h);
+    let mut m = match face {
+        "left" => Affine::linear_about(b.center(), a, t * a, 0.0, s),
+        "right" => Affine::linear_about(b.center(), a, -t * a, 0.0, s),
+        _ => Affine::linear_about(b.center(), a, t * a, -a, t * a),
+    };
+    match face {
+        "left" => {
+            m.e += -a * w / 2.0;
+            m.f += t * a * w / 2.0 + s * h / 2.0;
+        }
+        "right" => {
+            m.e += a * w / 2.0;
+            m.f += t * a * w / 2.0 + s * h / 2.0;
+        }
+        _ => {}
+    }
+    m
+}

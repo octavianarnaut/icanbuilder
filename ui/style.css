@@ -271,3 +271,6 @@ input, select { font: inherit; color: var(--fg); }
 .gn .field input[type="checkbox"] { width: auto; accent-color: var(--accent); }
 #overlay .clguide { stroke: #f5a623; stroke-width: 1; stroke-dasharray: 3 3; pointer-events: none; }
 #overlay .clhandle { fill: #f5a623; stroke: #fff; stroke-width: 1.5; pointer-events: auto; cursor: move; }
+#overlay .rotzone { fill: transparent; stroke: none; pointer-events: auto; }
+#board.zoom-in, #board.zoom-in * { cursor: zoom-in !important; }
+#board.zoom-out, #board.zoom-out * { cursor: zoom-out !important; }

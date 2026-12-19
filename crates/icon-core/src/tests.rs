@@ -80,7 +80,7 @@ fn pen_paths_draw_lines_and_curves() {
     let (mut p, c) = one();
     let a = |x, y| Anchor { x, y, ix: 0.0, iy: 0.0, ox: 0.0, oy: 0.0 };
     let curve = Anchor { x: 12.0, y: 4.0, ix: -4.0, iy: 0.0, ox: 4.0, oy: 0.0 };
-    p.add_shape(c, Geom::Path { points: vec![a(4.0, 12.0), curve, a(20.0, 12.0)], closed: false }).unwrap();
+    p.add_shape(c, Geom::Path { points: vec![a(4.0, 12.0), curve, a(20.0, 12.0)], closed: false, round: false }).unwrap();
     let svg = p.export_svg(c).unwrap();
     assert!(svg.contains("M4 12C4 12 8 4 12 4C16 4 20 12 20 12"), "{svg}");
 }
@@ -172,7 +172,7 @@ fn resizing_a_path_scales_its_handles() {
         Anchor { x: 0.0, y: 0.0, ix: 0.0, iy: 0.0, ox: 2.0, oy: 0.0 },
         Anchor { x: 10.0, y: 10.0, ix: 0.0, iy: -2.0, ox: 0.0, oy: 0.0 },
     ];
-    let id = p.add_shape(c, Geom::Path { points: pts, closed: false }).unwrap();
+    let id = p.add_shape(c, Geom::Path { points: pts, closed: false, round: false }).unwrap();
     let NodeKind::Shape { geom } = &p.node(id).unwrap().kind else { panic!() };
     let b = geom.bbox();
     p.set_box(id, b.x, b.y, b.w * 2.0, b.h * 2.0).unwrap();
@@ -527,7 +527,7 @@ fn union_as_outline_merges_areas_and_rounds_the_result() {
     let body = p.add_shape(c, rect(6.0, 10.0, 12.0, 11.0)).unwrap();
     let pts = [(12.0, 2.0), (3.0, 10.0), (21.0, 10.0)];
     let roof = p
-        .add_shape(c, Geom::Path { points: pts.iter().map(|&(x, y)| Anchor { x, y, ix: 0.0, iy: 0.0, ox: 0.0, oy: 0.0 }).collect(), closed: true })
+        .add_shape(c, Geom::Path { points: pts.iter().map(|&(x, y)| Anchor { x, y, ix: 0.0, iy: 0.0, ox: 0.0, oy: 0.0 }).collect(), closed: true, round: false })
         .unwrap();
     let u = p.combine(&[body, roof], false).unwrap();
     set_bool(&mut p, u, |k| if let NodeKind::Boolean { outline, .. } = k { *outline = true });
@@ -611,4 +611,70 @@ fn tiny_end_handles_are_written_as_none() {
         closed: false,
     };
     assert_eq!(p.to_d(), "M11 9.4C11 9.4 6 16 11 21.1C12 22 15 20 15 20");
+}
+
+fn drawn(p: &Project, id: u32) -> Vec<Pt> {
+    // Sample points along everything a node draws.
+    p.resolve(&p.eval(id, 0).unwrap(), false)
+        .iter()
+        .flat_map(|x| x.path.segs.iter().flat_map(|s| (0..=4).map(move |k| s.at(k as f64 / 4.0))).collect::<Vec<_>>())
+        .collect()
+}
+
+fn same_points(a: &[Pt], b: &[Pt]) -> bool {
+    a.iter().all(|p| b.iter().any(|q| p.dist(*q) < 1e-3)) && b.iter().all(|p| a.iter().any(|q| p.dist(*q) < 1e-3))
+}
+
+#[test]
+fn transform_scales_and_turns_shapes_in_place() {
+    let (mut p, c) = one();
+    let r = p.add_shape(c, rect(4.0, 4.0, 8.0, 6.0)).unwrap();
+    // Twice as big about (4, 4): still a rectangle.
+    p.transform(&[r], Affine { a: 2.0, b: 0.0, c: 0.0, d: 2.0, e: -4.0, f: -4.0 }).unwrap();
+    assert!(matches!(p.node(r).unwrap().kind, NodeKind::Shape { geom: Geom::Rect { x: 4.0, y: 4.0, w: 16.0, h: 12.0 } }));
+    // A 30° turn makes it a path that keeps the family's rounded corners.
+    p.transform(&[r], Affine::rotate_about(pt(12.0, 10.0), 30f64.to_radians())).unwrap();
+    match &p.node(r).unwrap().kind {
+        NodeKind::Shape { geom: Geom::Path { points, closed: true, round: true } } => assert_eq!(points.len(), 4),
+        k => panic!("{k:?}"),
+    }
+    let pieces = p.resolve(&p.eval(r, 0).unwrap(), false);
+    assert!(pieces[0].path.segs.iter().any(|s| matches!(s, Seg::Arc { .. })));
+}
+
+#[test]
+fn transforming_a_composition_moves_its_whole_drawing() {
+    let (mut p, c) = one();
+    // Corner radius and gaps stay the family's size, so leave them out here.
+    p.settings.radius = 0.0;
+    let r = p.add_shape(c, rect(6.5, 6.5, 11.0, 11.0)).unwrap();
+    let iso = p.add_op(c, NodeKind::Isometric { face: "top".into(), angle: 30.0 }, 300.0, 0.0).unwrap();
+    p.connect(r, iso, 0).unwrap();
+    let cl = p.add_op(c, NodeKind::cloner("linear", 24.0), 500.0, 0.0).unwrap();
+    p.connect(iso, cl, 0).unwrap();
+    let mut k = p.node(cl).unwrap().kind.clone();
+    if let NodeKind::Cloner { occlude, .. } = &mut k { *occlude = false; }
+    p.set_kind(cl, k).unwrap();
+    for m in [
+        Affine { a: 1.5, b: 0.0, c: 0.0, d: 1.5, e: -6.0, f: -6.0 },
+        Affine { a: 0.5, b: 0.0, c: 0.0, d: 1.0, e: 6.0, f: 0.0 },
+        Affine::rotate_about(pt(12.0, 12.0), 40f64.to_radians()),
+    ] {
+        let before: Vec<Pt> = drawn(&p, cl).iter().map(|q| m.apply(*q)).collect();
+        p.transform(&[cl], m).unwrap();
+        assert!(same_points(&before, &drawn(&p, cl)), "{m:?}");
+    }
+}
+
+#[test]
+fn swapping_a_shape_keeps_its_wiring() {
+    let (mut p, c) = one();
+    let r = p.add_shape(c, rect(4.0, 4.0, 8.0, 6.0)).unwrap();
+    let cl = p.add_op(c, NodeKind::cloner("linear", 24.0), 300.0, 0.0).unwrap();
+    p.connect(r, cl, 0).unwrap();
+    p.swap_shape(r, "ellipse", None).unwrap();
+    let n = p.node(r).unwrap();
+    assert!(matches!(n.kind, NodeKind::Shape { geom: Geom::Ellipse { x: 4.0, y: 4.0, w: 8.0, h: 6.0 } }));
+    assert_eq!(n.name, "Ellipse");
+    assert!(p.edges.iter().any(|e| e.from == r && e.to == cl));
 }

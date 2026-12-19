@@ -217,6 +217,35 @@ impl Affine {
     pub fn linear_about(p: Pt, a: f64, b: f64, c: f64, d: f64) -> Affine {
         Affine { a, b, c, d, e: p.x - a * p.x - c * p.y, f: p.y - b * p.x - d * p.y }
     }
+    pub const IDENTITY: Affine = Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 };
+    /// `self` after `first`: x ↦ self(first(x)).
+    pub fn after(&self, first: &Affine) -> Affine {
+        let (m, n) = (self, first);
+        Affine {
+            a: m.a * n.a + m.c * n.b,
+            b: m.b * n.a + m.d * n.b,
+            c: m.a * n.c + m.c * n.d,
+            d: m.b * n.c + m.d * n.d,
+            e: m.a * n.e + m.c * n.f + m.e,
+            f: m.b * n.e + m.d * n.f + m.f,
+        }
+    }
+    pub fn inverse(&self) -> Option<Affine> {
+        let det = self.a * self.d - self.b * self.c;
+        if det.abs() < 1e-12 {
+            return None;
+        }
+        let (a, b, c, d) = (self.d / det, -self.b / det, -self.c / det, self.a / det);
+        Some(Affine { a, b, c, d, e: -(a * self.e + c * self.f), f: -(b * self.e + d * self.f) })
+    }
+    /// The map without its translation, for vectors.
+    pub fn vec(&self, x: f64, y: f64) -> (f64, f64) {
+        (self.a * x + self.c * y, self.b * x + self.d * y)
+    }
+    /// Keeps the axes as axes (scale and move only, no turn or slant).
+    pub fn is_axis_aligned(&self) -> bool {
+        self.b.abs() < 1e-9 && self.c.abs() < 1e-9
+    }
     pub fn apply(&self, p: Pt) -> Pt {
         pt(self.a * p.x + self.c * p.y + self.e, self.b * p.x + self.d * p.y + self.f)
     }
