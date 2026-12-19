@@ -24,14 +24,10 @@
   <div id="app">
     <aside id="left" class="panel">
       <div class="tabs" id="left-tabs">
-        <button data-tab="canvases" class="on">Canvases</button>
+        <button data-tab="canvases" class="on">Layers</button>
         <button data-tab="assets">Assets</button>
       </div>
       <div id="canvases-tab" class="tab">
-        <section class="pane" id="canvases-pane">
-          <h2>Canvases <span class="count" id="canvas-count"></span><button id="add-canvas" class="mini-btn" title="New canvas (F, then click)"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button></h2>
-          <div id="canvas-list" class="list"></div>
-        </section>
         <section class="pane grow" id="layers-pane">
           <h2>Layers <span class="sub" id="layers-sub"></span></h2>
           <div id="layer-list" class="list"></div>
@@ -46,6 +42,13 @@
     </aside>
 
     <main id="center">
+      <div id="glyphs">
+        <div id="gbar">
+          <label class="gcols" title="Icons per row (− and +, or ⌘ + scroll)">Columns <input id="gcols" type="range" min="3" max="12" step="1" /><b id="gcols-v"></b></label>
+          <span class="gcount" id="gcount"></span>
+        </div>
+        <div id="gscroll" tabindex="-1"><div id="gspace"></div></div>
+      </div>
       <div id="board" tabindex="-1">
         <div id="world"></div>
         <svg id="overlay"></svg>
