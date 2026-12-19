@@ -404,13 +404,24 @@ pub enum NodeKind {
     /// Projects its input onto an isometric face ("top", "left", "right"),
     /// about the input's center. `angle` is the slope of the receding axes.
     Isometric { face: String, angle: f64 },
+    /// Bundles any number of inputs into one output without changing them:
+    /// downstream nodes treat the group as one shape. Input 0 draws at the
+    /// back. `open`: the node editor shows the members.
+    Group {
+        #[serde(default)]
+        open: bool,
+    },
 }
+
+/// Most inputs a group takes.
+pub const GROUP_MAX: u32 = 256;
 
 impl NodeKind {
     pub fn inputs(&self) -> u32 {
         match self {
             NodeKind::Boolean { .. } => 2,
             NodeKind::Cloner { .. } | NodeKind::Isometric { .. } => 1,
+            NodeKind::Group { .. } => GROUP_MAX,
             _ => 0,
         }
     }
@@ -479,7 +490,10 @@ impl NodeKind {
         }
     }
     fn is_leaf(&self) -> bool {
-        self.inputs() == 0
+        matches!(self, NodeKind::Shape { .. } | NodeKind::Instance { .. })
+    }
+    pub fn is_group(&self) -> bool {
+        matches!(self, NodeKind::Group { .. })
     }
 }
 
@@ -537,6 +551,7 @@ pub enum Error {
     NotAShape(u32),
     NotAnOperation(u32),
     NotEnough,
+    CantUngroup,
 }
 
 impl std::fmt::Display for Error {
@@ -552,6 +567,7 @@ impl std::fmt::Display for Error {
             Error::NotAShape(id) => write!(f, "node {id} is not a shape"),
             Error::NotAnOperation(id) => write!(f, "node {id} is not an operation"),
             Error::NotEnough => write!(f, "select at least two shapes"),
+            Error::CantUngroup => write!(f, "this group feeds a node with one input; ungroup it there first"),
         }
     }
 }
@@ -821,6 +837,7 @@ impl Project {
         let base = match kind {
             NodeKind::Cloner { .. } => "Cloner",
             NodeKind::Isometric { .. } => "Isometric",
+            NodeKind::Group { .. } => "Group",
             _ => "Boolean",
         };
         let kind = kind.clamped();
@@ -870,6 +887,138 @@ impl Project {
         for id in ids {
             self.hidden.remove(id);
         }
+        self.compact_groups();
+    }
+
+    /// Group inputs stay numbered 0, 1, 2… in order, with no holes.
+    fn compact_groups(&mut self) {
+        let groups: Vec<u32> = self.nodes.iter().filter(|n| n.kind.is_group()).map(|n| n.id).collect();
+        for g in groups {
+            let mut es: Vec<&mut Edge> = self.edges.iter_mut().filter(|e| e.to == g).collect();
+            es.sort_by_key(|e| e.port);
+            for (i, e) in es.into_iter().enumerate() {
+                e.port = i as u32;
+            }
+        }
+    }
+
+    /// The inputs of a node, in port order.
+    pub fn inputs_of(&self, id: u32) -> Vec<u32> {
+        let mut es: Vec<&Edge> = self.edges.iter().filter(|e| e.to == id).collect();
+        es.sort_by_key(|e| e.port);
+        es.into_iter().map(|e| e.from).collect()
+    }
+
+    /// Replaces a group's inputs with `kids`, in order.
+    fn set_inputs(&mut self, group: u32, kids: &[u32]) {
+        self.edges.retain(|e| e.to != group);
+        for (i, k) in kids.iter().enumerate() {
+            let id = self.next();
+            self.edges.push(Edge { id, from: *k, to: group, port: i as u32 });
+        }
+    }
+
+    /// Moves `ids` in the drawing order to sit where `at` is, keeping their order.
+    fn place_in_order(&mut self, ids: &[u32], at: u32) {
+        let moved: Vec<Node> = ids.iter().filter_map(|id| self.nodes.iter().position(|n| n.id == *id).map(|i| self.nodes.remove(i))).collect();
+        let i = self.nodes.iter().position(|n| n.id == at).map(|i| i + 1).unwrap_or(self.nodes.len());
+        for (k, n) in moved.into_iter().enumerate() {
+            self.nodes.insert(i + k, n);
+        }
+    }
+
+    /// The thing a click picks for `id`: walks up until it reaches a node
+    /// that feeds a group, or a root.
+    fn unit_of(&self, id: u32) -> u32 {
+        match self.edges.iter().find(|e| e.from == id) {
+            Some(e) if self.node(e.to).is_ok_and(|n| n.kind.is_group()) => id,
+            Some(e) => self.unit_of(e.to),
+            None => id,
+        }
+    }
+
+    /// Groups nodes (Figma's ⌘G). Members inside one group become a group
+    /// inside it; anything else groups the layers that draw it. Returns the group.
+    pub fn group(&mut self, ids: &[u32]) -> Result<u32, Error> {
+        let mut units: Vec<u32> = vec![];
+        for &id in ids {
+            self.node(id)?;
+            let u = self.unit_of(id);
+            if !units.contains(&u) {
+                units.push(u);
+            }
+        }
+        if units.is_empty() {
+            return Err(Error::NotEnough);
+        }
+        let parent_of = |p: &Self, u: u32| p.edges.iter().find(|e| e.from == u).map(|e| e.to);
+        let parent = parent_of(self, units[0]);
+        let inner = parent.is_some() && units.iter().all(|u| parent_of(self, *u) == parent);
+        if !inner {
+            let mut roots = vec![];
+            for &id in ids {
+                let r = self.root_of(id);
+                if !roots.contains(&r) {
+                    roots.push(r);
+                }
+            }
+            units = roots;
+        }
+        let canvas = self.node(units[0])?.canvas;
+        if units.iter().any(|u| self.node(*u).map(|n| n.canvas) != Ok(canvas)) {
+            return Err(Error::OtherCanvas);
+        }
+        let x = units.iter().map(|u| self.node(*u).map(|n| n.x).unwrap_or(0.0)).fold(f64::NEG_INFINITY, f64::max) + 230.0;
+        let y = units.iter().map(|u| self.node(*u).map(|n| n.y).unwrap_or(0.0)).sum::<f64>() / units.len() as f64;
+        let g = self.add_op(canvas, NodeKind::Group { open: false }, x, y)?;
+        if let (true, Some(p)) = (inner, parent) {
+            let siblings = self.inputs_of(p);
+            units.sort_by_key(|u| siblings.iter().position(|s| s == u));
+            let first = siblings.iter().position(|s| units.contains(s)).unwrap_or(0);
+            let mut rest: Vec<u32> = siblings.into_iter().filter(|s| !units.contains(s)).collect();
+            rest.insert(first.min(rest.len()), g);
+            self.set_inputs(g, &units);
+            self.set_inputs(p, &rest);
+            let top = *units.last().unwrap();
+            self.place_in_order(&[g], top);
+        } else {
+            units.sort_by_key(|u| self.nodes.iter().position(|n| n.id == *u));
+            self.set_inputs(g, &units);
+            let top = *units.last().unwrap();
+            self.place_in_order(&[g], top);
+        }
+        Ok(g)
+    }
+
+    /// Takes a group apart (⇧⌘G). Its members take its place. Returns them.
+    pub fn ungroup(&mut self, id: u32) -> Result<Vec<u32>, Error> {
+        if !self.node(id)?.kind.is_group() {
+            return Err(Error::NotAnOperation(id));
+        }
+        let kids = self.inputs_of(id);
+        match self.edges.iter().find(|e| e.from == id).cloned() {
+            Some(e) if self.node(e.to)?.kind.is_group() => {
+                let mut sib = self.inputs_of(e.to);
+                let i = sib.iter().position(|s| *s == id).unwrap_or(sib.len());
+                sib.splice(i..=i.min(sib.len() - 1), kids.iter().copied());
+                self.edges.retain(|x| x.to != id);
+                self.set_inputs(e.to, &sib);
+            }
+            Some(e) => {
+                if kids.len() != 1 {
+                    return Err(Error::CantUngroup);
+                }
+                self.edges.retain(|x| x.to != id && x.from != id);
+                let nid = self.next();
+                self.edges.push(Edge { id: nid, from: kids[0], to: e.to, port: e.port });
+            }
+            None => {
+                self.edges.retain(|x| x.to != id);
+                self.place_in_order(&kids, id);
+            }
+        }
+        self.delete_nodes(&[id]);
+        Ok(kids)
     }
 
     /// Does `node` depend on `target` (or is it `target`)?
@@ -903,6 +1052,17 @@ impl Project {
         if self.depends_on(from, to) {
             return Err(Error::Cycle);
         }
+        let group = b.kind.is_group();
+        if group {
+            // A group takes it at that slot (after the last one at most);
+            // a node already in the group just moves there.
+            let mut kids = self.inputs_of(to);
+            kids.retain(|k| *k != from);
+            kids.insert((port as usize).min(kids.len()), from);
+            self.edges.retain(|e| !(e.from == from && e.to == to));
+            self.set_inputs(to, &kids);
+            return Ok(self.edges.iter().find(|e| e.from == from && e.to == to).map(|e| e.id).unwrap_or(0));
+        }
         self.edges.retain(|e| !(e.to == to && e.port == port));
         let id = self.next();
         self.edges.push(Edge { id, from, to, port });
@@ -911,7 +1071,9 @@ impl Project {
 
     pub fn disconnect(&mut self, edge: u32) -> Result<Edge, Error> {
         let i = self.edges.iter().position(|e| e.id == edge).ok_or(Error::NoEdge(edge))?;
-        Ok(self.edges.remove(i))
+        let e = self.edges.remove(i);
+        self.compact_groups();
+        Ok(e)
     }
 
     /// Combines nodes the way Figma's boolean buttons do. Each id stands for
@@ -1163,6 +1325,10 @@ impl Project {
         if n.kind.is_leaf() {
             return Some(Tree::Leaf { node: id, parts: self.leaf_parts(n) });
         }
+        if n.kind.is_group() {
+            let children = self.inputs_of(id).into_iter().map(|k| self.eval(k, depth + 1)).collect();
+            return Some(Tree::Op { node: id, kind: n.kind.clone(), children });
+        }
         let children = (0..n.kind.inputs())
             .map(|port| {
                 let e = self.edges.iter().find(|e| e.to == id && e.port == port)?;
@@ -1178,6 +1344,9 @@ impl Project {
         }
         match t {
             Tree::Leaf { node, parts } => parts.iter().flat_map(|p| p.pieces(*node)).collect(),
+            Tree::Op { kind: NodeKind::Group { .. }, children, .. } => {
+                children.iter().flatten().flat_map(|c| self.resolve(c, skip_hidden)).collect()
+            }
             Tree::Op { kind, children, .. } => {
                 let mut parts = children.iter().map(|c| c.as_ref().map(|c| self.resolve(c, skip_hidden)).unwrap_or_default());
                 let lower = parts.next().unwrap_or_default();
@@ -1253,6 +1422,7 @@ impl Project {
             NodeKind::Boolean { .. } => "subtract",
             NodeKind::Cloner { .. } => "cloner",
             NodeKind::Isometric { .. } => "isometric",
+            NodeKind::Group { .. } => "group",
         };
         let children = match t {
             Tree::Leaf { .. } => vec![],

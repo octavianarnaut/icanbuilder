@@ -36,15 +36,17 @@ const ICON = {
   canvas: svgIcon(`<rect x="4" y="4" width="16" height="16" rx="1"/>`),
   cloner: svgIcon(`<rect x="3" y="3" width="11" height="11" rx="2"/><path d="M17 7h2a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2v-2"/>`),
   isometric: svgIcon(`<path d="M12 3l9 5-9 5-9-5z"/><path d="M3 8v8l9 5 9-5V8"/><path d="M12 13v8"/>`),
+  group: svgIcon(`<rect x="3" y="3" width="18" height="18" rx="2" stroke-dasharray="3 3"/><rect x="7" y="7" width="5" height="5" rx="1"/><rect x="12" y="12" width="5" height="5" rx="1"/>`),
 };
-const KIND_ICON = { rect: ICON.rect, ellipse: ICON.ellipse, line: ICON.line, polygon: ICON.polygon, path: ICON.path, instance: ICON.instance, subtract: ICON.subtract, union: ICON.union, cloner: ICON.cloner, isometric: ICON.isometric };
-const KIND_COLOR = { shape: "var(--c-input)", instance: "var(--c-out)", boolean: "var(--c-op)", cloner: "#f5a623", isometric: "#f5a623" };
-const opInputs = (n) => (n.type === "boolean" ? (n.op === "subtract" ? ["Base", "Cutter"] : ["A", "B"]) : ["Input"]);
+const KIND_ICON = { rect: ICON.rect, ellipse: ICON.ellipse, line: ICON.line, polygon: ICON.polygon, path: ICON.path, instance: ICON.instance, subtract: ICON.subtract, union: ICON.union, cloner: ICON.cloner, isometric: ICON.isometric, group: ICON.group };
+const KIND_COLOR = { shape: "var(--c-input)", instance: "var(--c-out)", boolean: "var(--c-op)", cloner: "#f5a623", isometric: "#f5a623", group: "#8e8e93" };
+const opInputs = (n) => (n.type === "group" ? [...childrenOf(n.id).map((id) => node(id)?.name ?? "?"), "Add"] : n.type === "boolean" ? (n.op === "subtract" ? ["Base", "Cutter"] : ["A", "B"]) : ["Input"]);
 // The three node types; each picks its mode inside the node.
 const NODE_TYPES = [
   { kind: "boolean", name: "Boolean", icon: () => ICON.subtract, extra: { op: "subtract" } },
   { kind: "cloner", name: "Cloner", icon: () => ICON.cloner, extra: { mode: "linear" } },
   { kind: "isometric", name: "Isometric", icon: () => ICON.isometric, extra: { face: "top" } },
+  { kind: "group", name: "Group", icon: () => ICON.group, extra: {} },
 ];
 const TOOLS = [
   { id: "move", name: "Move", key: "V", icon: ICON.move },
@@ -79,6 +81,7 @@ let editPath = null;        // node id of the path whose points are being edited
 let selAnchor = null;
 let clip = null;            // copied node ids
 let graphFor = null;        // canvas the node editor was last fitted to
+let scope = null;           // group entered with a double-click: clicks pick its members
 
 const S = () => P.settings.size;
 const canvas = (id = active) => P.canvases.find((c) => c.id === id);
@@ -116,6 +119,46 @@ function leavesUnder(ids, out = new Set()) {
 }
 function rootOf(id) { const e = P.edges.find((x) => x.from === id); return e ? rootOf(e.to) : id; }
 function rootsOf(ids) { return [...new Set(ids.map(rootOf))]; }
+const parentOf = (id) => P.edges.find((x) => x.from === id)?.to;
+function chainOf(id) { const out = [id]; let p; while ((p = parentOf(out[out.length - 1])) !== undefined) out.push(p); return out; }
+// What a click on a shape picks: the outermost group around it (inside the
+// entered group, if the shape is in it), else the shape itself.
+function pickTarget(leaf, sc = scope) {
+  let chain = chainOf(leaf);
+  const i = sc == null ? -1 : chain.indexOf(sc);
+  if (i >= 0) chain = chain.slice(0, i);
+  let t = leaf;
+  chain.forEach((id) => { if (node(id)?.type === "group") t = id; });
+  return t;
+}
+// Members of closed groups are folded away in the node editor.
+function foldedNodes() {
+  const out = new Set();
+  const walk = (id) => childrenOf(id).forEach((k) => { if (!out.has(k)) { out.add(k); walk(k); } });
+  P.nodes.filter((n) => n.type === "group" && !n.open).forEach((n) => walk(n.id));
+  return out;
+}
+async function groupSel() {
+  if (!sel.length) return;
+  try {
+    const g = await api("group", { ids: sel });
+    sel = [g];
+    if (scope != null && !chainOf(g).includes(scope)) scope = null;
+    renderAll();
+    toast("Grouped · ⇧⌘G ungroups");
+  } catch (err) { toast(String(err)); }
+}
+async function ungroupSel() {
+  const groups = sel.filter((id) => node(id)?.type === "group");
+  if (!groups.length) return;
+  const out = [];
+  try {
+    for (const g of groups) out.push(...(await api("ungroup", { id: g })));
+  } catch (err) { toast(String(err)); }
+  if (groups.includes(scope)) scope = null;
+  sel = out.length ? out : sel.filter((id) => node(id));
+  renderAll();
+}
 function boxOf(c, ids) {
   let b = null;
   for (const id of ids) {
@@ -143,6 +186,7 @@ function findLayer(list, id) {
 // ---------- render all ----------
 
 function renderAll() {
+  if (scope != null && node(scope)?.type !== "group") scope = null;
   if (active && !canvas(active)) { active = null; canvasSel = false; }
   if (!active && P.canvases.length) active = P.canvases[0].id;
   sel = sel.filter((id) => node(id) && node(id).canvas === active);
@@ -243,6 +287,7 @@ function applyView() {
     wrap.style.width = wrap.style.height = s * view.z + "px";
     decorate(wrap, view.z);
   }
+  $("world").style.setProperty("--hitw", String(Math.max(P.settings.stroke, 12 / view.z)));
   $("zoom-btn").firstChild.textContent = Math.round(view.z * 100) + "%";
   drawOverlay();
 }
@@ -285,6 +330,14 @@ function drawOverlay() {
   }
   if (pen) return drawPenOverlay(ov);
   if (editPath) return drawPathEditor(ov);
+  if (c && scope != null && node(scope)?.canvas === c.id) {
+    const sb = selBox(c, [scope]);
+    if (sb) {
+      const pad = P.settings.stroke / 2 + 1;
+      const o = toScreen(c, sb.x - pad, sb.y - pad);
+      el("rect", { class: "scope", x: o.x + 0.5, y: o.y + 0.5, width: (sb.w + 2 * pad) * view.z, height: (sb.h + 2 * pad) * view.z }, ov);
+    }
+  }
   if (!c || !sel.length) return;
   const b = selBox(c);
   if (!b) return;
@@ -416,7 +469,7 @@ function setTool(t) {
 const board = $("board");
 
 function selectCanvas(id, itself = false) {
-  if (active !== id) { sel = []; selEdge = null; }
+  if (active !== id) { sel = []; selEdge = null; scope = null; }
   active = id;
   canvasSel = itself;
   area = "board";
@@ -464,7 +517,7 @@ board.addEventListener("pointerdown", async (e) => {
   }
   const g = e.target.closest(".shapes > g");
   if (!cv) {
-    sel = []; canvasSel = false; selEdge = null;
+    sel = []; canvasSel = false; selEdge = null; scope = null;
     renderAll();
     return;
   }
@@ -478,10 +531,21 @@ board.addEventListener("pointerdown", async (e) => {
     board.setPointerCapture(e.pointerId);
     return;
   }
+  // pointerdown carries no click count, and the board redraws between the
+  // two clicks (so no dblclick event fires): time it here.
+  const now = performance.now(), prev = lastDown;
+  lastDown = { t: now, id: g.dataset.id, x: e.clientX, y: e.clientY };
+  if (!e.shiftKey && prev && prev.id === g.dataset.id && now - prev.t < 450 && Math.hypot(e.clientX - prev.x, e.clientY - prev.y) < 6) {
+    lastDown = null;
+    boardDoubleClick(g);
+    return;
+  }
   const leaf = +g.dataset.id;
+  if (scope != null && !chainOf(leaf).includes(scope)) scope = null;
+  const target = pickTarget(leaf);
   const covered = [...leavesUnder(sel)].includes(leaf);
-  if (e.shiftKey) sel = sel.includes(leaf) ? sel.filter((x) => x !== leaf) : [...sel, leaf];
-  else if (!covered) sel = [leaf];
+  if (e.shiftKey) sel = sel.includes(target) ? sel.filter((x) => x !== target) : [...sel, target];
+  else if (!covered) sel = [target];
   selEdge = null;
   renderAll();
   if (!sel.length) return;
@@ -537,8 +601,8 @@ board.addEventListener("pointermove", (e) => {
     const b = toWorld(Math.max(drag.rect.x0, drag.rect.x1) + r.left, Math.max(drag.rect.y0, drag.rect.y1) + r.top);
     const hits = c.boxes.filter((lb) => {
       const x0 = c.x + lb.bbox.x, y0 = c.y + lb.bbox.y;
-      return x0 <= b.x && x0 + lb.bbox.w >= a.x && y0 <= b.y && y0 + lb.bbox.h >= a.y;
-    }).map((lb) => lb.node);
+      return isLeaf(node(lb.node)) && x0 <= b.x && x0 + lb.bbox.w >= a.x && y0 <= b.y && y0 + lb.bbox.h >= a.y;
+    }).map((lb) => pickTarget(lb.node));
     sel = [...new Set([...drag.base, ...hits])];
     renderBoard();
   } else if (drag.kind === "pen") {
@@ -657,14 +721,20 @@ const endDrag = async (e) => {
 board.addEventListener("pointerup", endDrag);
 board.addEventListener("pointercancel", endDrag);
 
-board.addEventListener("dblclick", (e) => {
-  if (tool !== "move") return;
-  const g = e.target.closest(".shapes > g");
-  if (g) {
-    const n = node(+g.dataset.id);
-    if (n && kindOf(n) === "path") enterPathEdit(n.id);
+let lastDown = null;
+function boardDoubleClick(g) {
+  const leaf = +g.dataset.id;
+  const t = pickTarget(leaf);
+  if (node(t)?.type === "group") {
+    // Enter the group: clicks now pick what's inside it.
+    scope = t;
+    sel = [pickTarget(leaf)];
+    renderAll();
+    return;
   }
-});
+  const n = node(leaf);
+  if (n && kindOf(n) === "path") enterPathEdit(n.id);
+}
 
 board.addEventListener("contextmenu", (e) => {
   e.preventDefault();
@@ -675,7 +745,8 @@ board.addEventListener("contextmenu", (e) => {
   if (g && cv) {
     if (cv.id !== active) { active = cv.id; sel = []; }
     const leaf = +g.dataset.id;
-    if (![...leavesUnder(sel)].includes(leaf)) sel = [leaf];
+    if (scope != null && !chainOf(leaf).includes(scope)) scope = null;
+    if (![...leavesUnder(sel)].includes(leaf)) sel = [pickTarget(leaf)];
     canvasSel = false;
     renderAll();
     return selectionMenu(e);
@@ -717,6 +788,9 @@ function selectionMenu(e) {
     items.push({ sep: true });
   }
   items.push(...modifierItems());
+  items.push({ label: "Group selection", kb: "⌘G", action: groupSel });
+  if (sel.some((id) => node(id)?.type === "group")) items.push({ label: "Ungroup", kb: "⇧⌘G", action: ungroupSel });
+  items.push({ sep: true });
   if (one) {
     items.push({ label: "Save as asset", kb: "⌥⌘K", action: () => saveAsset(one.id) });
     const root = rootOf(one.id);
@@ -1133,7 +1207,7 @@ function applyGraphView() {
   graph.style.backgroundPosition = `${gview.x}px ${gview.y}px`;
 }
 
-const graphNodes = () => P.nodes.filter((n) => n.canvas === active);
+const graphNodes = () => { const f = foldedNodes(); return P.nodes.filter((n) => n.canvas === active && !f.has(n.id)); };
 
 function nodeMeta(n) {
   if (n.type === "shape") {
@@ -1149,6 +1223,7 @@ function nodeMeta(n) {
   }
   if (n.type === "boolean") return n.op === "subtract" ? "Cutter leaves a gap" : "Both drawn together";
   if (n.type === "isometric") return `${n.face[0].toUpperCase() + n.face.slice(1)} face · ${fmt(n.angle)}°`;
+  if (n.type === "group") { const k = childrenOf(n.id).length; return `${k} layer${k === 1 ? "" : "s"}`; }
   return "";
 }
 
@@ -1161,10 +1236,16 @@ function renderGraph() {
   for (const n of graphNodes()) {
     const leaf = isLeaf(n);
     const color = KIND_COLOR[n.type];
-    const kindName = n.type === "shape" ? n.geom.shape === "polygon" && n.geom.sides === 3 ? "Triangle" : n.geom.shape[0].toUpperCase() + n.geom.shape.slice(1) : n.type === "instance" ? "Asset" : n.type === "boolean" ? (n.op === "subtract" ? "Subtract" : "Union") : n.type === "cloner" ? { linear: "Row", grid: "Grid", radial: "Radial" }[n.mode] : n.face[0].toUpperCase() + n.face.slice(1) + " face";
+    const kindName = n.type === "shape" ? n.geom.shape === "polygon" && n.geom.sides === 3 ? "Triangle" : n.geom.shape[0].toUpperCase() + n.geom.shape.slice(1) : n.type === "instance" ? "Asset" : n.type === "boolean" ? (n.op === "subtract" ? "Subtract" : "Union") : n.type === "cloner" ? { linear: "Row", grid: "Grid", radial: "Radial" }[n.mode] : n.type === "group" ? "Group" : n.face[0].toUpperCase() + n.face.slice(1) + " face";
     let body = `<div class="thumbrow"><span class="big">${thumb(n.id)}</span><span class="meta">${esc(nodeMeta(n))}</span></div>`;
     body += `<div class="prow out"><span class="lbl" style="text-align:right">${leaf ? "Shape" : "Result"}</span><span class="port out" data-node="${n.id}"></span></div>`;
-    if (!leaf) {
+    if (n.type === "group") {
+      body += `<div class="field"><span>Members</span><button class="gtoggle" data-act="open">${n.open ? "Hide" : "Show"}</button></div>`;
+      if (n.open) body += opInputs(n).map((nm, i, all) => {
+        const last = i === all.length - 1;
+        return `<div class="prow ${last ? "add" : ""}"><span class="port in ${last ? "" : "on"}" data-node="${n.id}" data-port="${i}"></span><span class="lbl">${esc(nm)}</span></div>`;
+      }).join("");
+    } else if (!leaf) {
       const modes = n.type === "boolean" ? [["subtract", "Subtract"], ["union", "Union"]] : n.type === "cloner" ? [["linear", "Linear"], ["grid", "Grid"], ["radial", "Radial"]] : [["top", "Top"], ["left", "Left"], ["right", "Right"]];
       const key = n.type === "boolean" ? "op" : n.type === "cloner" ? "mode" : "face";
       body += `<div class="field"><span>${n.type === "isometric" ? "Face" : "Mode"}</span><select data-act="mode" data-key="${key}">${modes.map(([v, l]) => `<option value="${v}" ${n[key] === v ? "selected" : ""}>${l}</option>`).join("")}</select></div>`;
@@ -1184,6 +1265,11 @@ function renderGraph() {
       mode.addEventListener("pointerdown", (e) => e.stopPropagation());
       mode.addEventListener("keydown", (e) => e.stopPropagation());
       mode.addEventListener("change", () => run("set_params", { id: n.id, params: { [mode.dataset.key]: mode.value } }));
+    }
+    const tog = div.querySelector('[data-act="open"]');
+    if (tog) {
+      tog.addEventListener("pointerdown", (e) => e.stopPropagation());
+      tog.addEventListener("click", () => run("set_params", { id: n.id, params: { open: !n.open }, merge: true }));
     }
     const gap = div.querySelector('[data-act="gap"]');
     if (gap) {
@@ -1285,7 +1371,11 @@ graph.addEventListener("pointerdown", (e) => {
   selEdge = null; canvasSel = false;
   renderBoard(); renderLeft(); renderInspector();
   for (const n of $("gnodes").children) n.classList.toggle("sel", sel.includes(+n.dataset.id));
-  drag = { kind: "gmove", sx: e.clientX, sy: e.clientY, start: sel.map((n) => ({ id: n, x: node(n).x, y: node(n).y })), moved: false };
+  // A closed group carries its folded members along.
+  const carry = new Set(sel);
+  const fold = (id) => childrenOf(id).forEach((k) => { if (!carry.has(k)) { carry.add(k); fold(k); } });
+  sel.filter((id) => node(id)?.type === "group" && !node(id).open).forEach(fold);
+  drag = { kind: "gmove", sx: e.clientX, sy: e.clientY, start: [...carry].map((n) => ({ id: n, x: node(n).x, y: node(n).y })), moved: false };
   graph.setPointerCapture(e.pointerId);
 });
 
@@ -1416,7 +1506,7 @@ function renderNodeList() {
   };
   for (const t of NODE_TYPES) item(sec, t.kind, t.name, t.extra);
   host.appendChild(sec);
-  host.appendChild(html(`<div class="ngroup"><h3>Tip</h3><div style="padding:0 10px;color:var(--gmuted);line-height:1.5">Each node picks its mode inside: Boolean (subtract, union), Cloner (linear, grid, radial), Isometric (top, left, right). Select shapes on the canvas and right-click to wire them for you.</div></div>`));
+  host.appendChild(html(`<div class="ngroup"><h3>Tip</h3><div style="padding:0 10px;color:var(--gmuted);line-height:1.5">Each node picks its mode inside: Boolean (subtract, union), Cloner (linear, grid, radial), Isometric (top, left, right). Group (⌘G) bundles shapes so other nodes treat them as one. Select shapes on the canvas and right-click to wire them for you.</div></div>`));
 }
 
 function startPaletteDrag(e, kind, name, extra = {}) {
@@ -1604,6 +1694,8 @@ function selectionSection(c) {
     }
     sec.appendChild(field("Overlap", seg([[false, "Show all"], [true, "Hide behind"]], n.occlude, (v) => set({ occlude: v }))));
     if (n.occlude) sec.appendChild(field("Gap", numField("px", n.gap, (v, s) => set({ gap: v }, s), { step: 0.25 })));
+  } else if (n?.type === "group") {
+    sec.appendChild(html(`<div class="note" style="margin-top:10px">${esc(nodeMeta(n))}, kept as they are. Nodes it feeds treat them as one shape. Double-click on the canvas to edit inside; Esc steps back out.</div>`));
   } else if (n?.type === "isometric") {
     const set = (patch, s) => scrubbed("set_params", { id: n.id, params: patch }, s);
     sec.appendChild(html(`<div class="note" style="margin-top:10px">Lays its input onto a face of an isometric cube, about its center. The shapes underneath stay editable.</div>`));
@@ -1615,6 +1707,8 @@ function selectionSection(c) {
   const add = (label, fn, cls = "btn") => { const bt = html(`<button class="${cls}">${label}</button>`); bt.onclick = fn; btns.appendChild(bt); };
   if (rootsOf(sel).length >= 2) add("Boolean", () => combine("subtract"));
   if (rootsOf(sel).length === 1) { add("Cloner", () => wrap("cloner", { mode: "linear" })); add("Isometric", () => wrap("isometric", { face: "top" })); }
+  add("Group", groupSel);
+  if (n?.type === "group") add("Ungroup", ungroupSel);
   if (n) add("Save as asset", () => saveAsset(n.id));
   if (n?.type === "shape" && n.geom.shape === "path" && !editPath) add("Edit points", () => enterPathEdit(n.id));
   add("Delete", deleteSel);
@@ -1869,7 +1963,11 @@ window.addEventListener("keydown", async (e) => {
     if (e.key === "Escape" || e.key === "Enter") { e.preventDefault(); exitPathEdit(); return; }
     if (e.key === "Backspace" || e.key === "Delete") { e.preventDefault(); deleteAnchor(); return; }
   }
-  if (e.key === "Escape") { closeMenu(); sel = []; selEdge = null; canvasSel = false; setTool("move"); renderAll(); return; }
+  if (e.key === "Escape") {
+    closeMenu();
+    if (scope != null) { sel = [scope]; scope = null; } else { sel = []; selEdge = null; canvasSel = false; }
+    setTool("move"); renderAll(); return;
+  }
   if (!mod && !e.altKey) {
     const t = TOOLS.find((t) => t.key && t.key.toLowerCase() === k);
     if (t) { e.preventDefault(); setTool(t.id); renderInspector(); return; }
@@ -1879,6 +1977,7 @@ window.addEventListener("keydown", async (e) => {
   if (mod && k === "d") { e.preventDefault(); duplicateSel(); return; }
   if (mod && e.altKey && e.code === "KeyK" && sel.length === 1) { e.preventDefault(); saveAsset(sel[0]); return; }
   if (mod && e.altKey && e.code === "KeyB") { e.preventDefault(); combine("subtract"); return; }
+  if (mod && !e.altKey && e.code === "KeyG") { e.preventDefault(); e.shiftKey ? ungroupSel() : groupSel(); return; }
 
   if (area === "nodes") {
     if (e.key === "Backspace" || e.key === "Delete") {

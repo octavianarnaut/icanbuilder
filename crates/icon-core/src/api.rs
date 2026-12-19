@@ -84,10 +84,13 @@ impl App {
                     "union" => NodeKind::union(),
                     "cloner" => NodeKind::cloner(a["mode"].as_str().unwrap_or("linear"), p.settings.size),
                     "isometric" => NodeKind::Isometric { face: a["face"].as_str().unwrap_or("top").into(), angle: 30.0 },
+                    "group" => NodeKind::Group { open: true },
                     k => return Err(format!("unknown operation {k}")),
                 };
                 ret = r(p.add_op(u("canvas")?, kind, f("x")?, f("y")?))?;
             }
+            "group" => ret = r(p.group(&ids("ids")))?,
+            "ungroup" => ret = json!(p.ungroup(u("id")?).map_err(|e| e.to_string())?),
             "combine" => ret = r(p.combine(&ids("ids"), s("kind")? == "subtract"))?,
             "move_node" => e(p.move_node(u("id")?, f("x")?, f("y")?))?,
             "rename_node" => e(p.rename_node(u("id")?, &s("name")?))?,

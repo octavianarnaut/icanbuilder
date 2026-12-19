@@ -370,3 +370,60 @@ fn early_subtract_and_union_files_still_open() {
     assert!(w.app.project.node(s).unwrap().kind.is_subtract());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn group_bundles_shapes_and_ungroups() {
+    let mut p = Project::empty();
+    let c = p.add_canvas(None, None);
+    let bars: Vec<u32> = (0..3)
+        .map(|i| p.add_shape(c, Geom::Line { x1: 4.0, y1: 6.0 + 6.0 * i as f64, x2: 20.0, y2: 6.0 + 6.0 * i as f64 }).unwrap())
+        .collect();
+    let dot = p.add_shape(c, Geom::Ellipse { x: 10.0, y: 10.0, w: 4.0, h: 4.0 }).unwrap();
+    let g = p.group(&bars).unwrap();
+    assert_eq!(p.inputs_of(g), bars);
+    assert!(p.is_root(g));
+    // Drawn exactly as before.
+    let v = p.canvas_view(&p.canvases[0]);
+    assert_eq!(v.layers.len(), 2);
+    // One wire subtracts the dot from all three bars.
+    let s = p.combine(&[g, dot], true).unwrap();
+    assert_eq!(p.inputs_of(s), vec![g, dot]);
+    let pieces = p.resolve(&p.eval(s, 0).unwrap(), false);
+    assert!(pieces.len() > 4, "the middle bar is cut in two");
+    // A group inside the group.
+    let inner = p.group(&bars[..2]).unwrap();
+    assert_eq!(p.inputs_of(g), vec![inner, bars[2]]);
+    assert_eq!(p.inputs_of(inner), bars[..2].to_vec());
+    // Ungrouping puts the members back in its place.
+    assert_eq!(p.ungroup(inner).unwrap(), bars[..2].to_vec());
+    assert_eq!(p.inputs_of(g), bars);
+    // A group feeding a two-input node can't spill three members into it.
+    assert!(p.ungroup(g).is_err());
+    p.delete_nodes(&[s]);
+    let kids = p.ungroup(g).unwrap();
+    assert_eq!(kids, bars);
+    assert!(bars.iter().all(|b| p.is_root(*b)));
+    // Saved as an asset, a group keeps all its members.
+    let g2 = p.group(&bars).unwrap();
+    let a = p.save_asset(g2, None).unwrap();
+    assert_eq!(p.assets.iter().find(|x| x.id == a).unwrap().paths.len(), 3);
+}
+
+#[test]
+fn wiring_into_a_group_appends_and_disconnect_closes_the_hole() {
+    let mut p = Project::empty();
+    let c = p.add_canvas(None, None);
+    let a = p.add_shape(c, Geom::Rect { x: 2.0, y: 2.0, w: 6.0, h: 6.0 }).unwrap();
+    let b = p.add_shape(c, Geom::Rect { x: 12.0, y: 2.0, w: 6.0, h: 6.0 }).unwrap();
+    let d = p.add_shape(c, Geom::Rect { x: 2.0, y: 12.0, w: 6.0, h: 6.0 }).unwrap();
+    let g = p.add_op(c, NodeKind::Group { open: true }, 300.0, 0.0).unwrap();
+    p.connect(a, g, 0).unwrap();
+    p.connect(b, g, 99).unwrap();
+    p.connect(d, g, 1).unwrap();
+    assert_eq!(p.inputs_of(g), vec![a, d, b]);
+    let e = p.edges.iter().find(|e| e.from == d).unwrap().id;
+    p.disconnect(e).unwrap();
+    assert_eq!(p.inputs_of(g), vec![a, b]);
+    assert_eq!(p.edges.iter().filter(|e| e.to == g).map(|e| e.port).collect::<Vec<_>>().len(), 2);
+    assert!(p.edges.iter().filter(|e| e.to == g).all(|e| e.port < 2));
+}

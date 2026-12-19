@@ -105,7 +105,8 @@ input, select { font: inherit; color: var(--fg); }
 .grid line { stroke: var(--grid); }
 .keylines * { stroke: var(--key); }
 .shapes { fill: none; }
-.shapes .hit { stroke: transparent; stroke-width: 12px; vector-effect: non-scaling-stroke; pointer-events: stroke; }
+/* 12 screen px wide at any zoom (set from JS: non-scaling strokes hit-test at their unscaled width in Chrome/WebKit). */
+.shapes .hit { stroke: transparent; stroke-width: var(--hitw, 1); pointer-events: stroke; }
 .shapes g.lit { color: var(--accent); }
 .shapes g.lit-soft { color: color-mix(in srgb, var(--accent) 70%, #1e1e1e); }
 #board.drawing, #board.drawing .cv, #board.drawing .shapes .hit { cursor: crosshair; }
@@ -264,3 +265,6 @@ input, select { font: inherit; color: var(--fg); }
 #menu .pick svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 #menu input.zin { margin: 2px 8px 6px; width: calc(100% - 16px); height: 24px; border-radius: 4px; border: 1px solid #3a3a3e; background: #2c2c2c; color: #fff; padding: 0 6px; outline: none; }
 .gn .field select { background: var(--graph); border: 1px solid var(--gnode-line); color: var(--gfg); border-radius: 4px; padding: 1px 2px; outline: none; font: inherit; }
+#overlay .scope { fill: none; stroke: var(--accent); stroke-width: 1; stroke-dasharray: 4 3; opacity: 0.8; }
+.gn .gtoggle { background: var(--graph); border: 1px solid var(--gnode-line); color: var(--gfg); border-radius: 4px; padding: 1px 8px; font: inherit; cursor: pointer; }
+.gn .prow.add .lbl { color: var(--gmuted); font-style: italic; }
