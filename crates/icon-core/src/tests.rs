@@ -427,3 +427,30 @@ fn wiring_into_a_group_appends_and_disconnect_closes_the_hole() {
     assert_eq!(p.edges.iter().filter(|e| e.to == g).map(|e| e.port).collect::<Vec<_>>().len(), 2);
     assert!(p.edges.iter().filter(|e| e.to == g).all(|e| e.port < 2));
 }
+
+#[test]
+fn cloner_reverse_puts_the_first_copy_in_front() {
+    let (mut p, c) = one();
+    let r = p.add_shape(c, rect(4.0, 4.0, 10.0, 10.0)).unwrap();
+    let cl = p.add_op(c, NodeKind::cloner("linear", 24.0), 300.0, 0.0).unwrap();
+    p.connect(r, cl, 0).unwrap();
+    let mut k = p.node(cl).unwrap().kind.clone();
+    if let NodeKind::Cloner { occlude, dx, dy, count, .. } = &mut k {
+        *occlude = true;
+        *dx = 5.0;
+        *dy = 5.0;
+        *count = 2;
+    }
+    p.set_kind(cl, k.clone()).unwrap();
+    let front = |p: &Project| {
+        let pieces = p.resolve(&p.eval(cl, 0).unwrap(), false);
+        // The copy drawn whole (a clean closed rect) is the front one.
+        pieces.iter().filter(|x| x.path.closed).map(|x| x.path.bbox().x).collect::<Vec<_>>()
+    };
+    assert_eq!(front(&p), vec![9.0]);
+    if let NodeKind::Cloner { reverse, .. } = &mut k {
+        *reverse = true;
+    }
+    p.set_kind(cl, k).unwrap();
+    assert_eq!(front(&p), vec![4.0]);
+}

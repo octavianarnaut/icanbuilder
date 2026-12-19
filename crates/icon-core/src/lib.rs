@@ -411,6 +411,9 @@ pub enum NodeKind {
         cy: f64,
         #[serde(default)]
         start: f64,
+        /// The first copy is in front instead of the last.
+        #[serde(default)]
+        reverse: bool,
         occlude: bool,
         gap: f64,
     },
@@ -460,6 +463,7 @@ impl NodeKind {
             cx: size / 2.0,
             cy: size / 2.0,
             start: 0.0,
+            reverse: false,
             occlude: false,
             gap: 1.0,
         }
@@ -468,7 +472,8 @@ impl NodeKind {
 
     fn clamped(self) -> NodeKind {
         match self {
-            NodeKind::Cloner { mode, count, cols, rows, dx, dy, cx, cy, start, occlude, gap } => NodeKind::Cloner {
+            NodeKind::Cloner { mode, count, cols, rows, dx, dy, cx, cy, start, reverse, occlude, gap } => NodeKind::Cloner {
+                reverse,
                 start: (start * 2.0).round() / 2.0 % 360.0,
                 mode: if ["linear", "grid", "radial"].contains(&mode.as_str()) { mode } else { "linear".into() },
                 count: count.clamp(1, 64),
@@ -1394,8 +1399,12 @@ impl Project {
                         };
                         lower.iter().map(|p| p.mapped(&m)).collect()
                     }
-                    NodeKind::Cloner { occlude, gap, .. } => {
-                        let copies: Vec<Vec<Piece>> = kind.clone_maps().iter().map(|m| lower.iter().map(|p| p.mapped(m)).collect()).collect();
+                    NodeKind::Cloner { occlude, gap, reverse, .. } => {
+                        // Back to front.
+                        let mut copies: Vec<Vec<Piece>> = kind.clone_maps().iter().map(|m| lower.iter().map(|p| p.mapped(m)).collect()).collect();
+                        if *reverse {
+                            copies.reverse();
+                        }
                         if !occlude {
                             return copies.into_iter().flatten().collect();
                         }

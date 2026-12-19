@@ -338,6 +338,7 @@ function drawOverlay() {
       el("rect", { class: "scope", x: o.x + 0.5, y: o.y + 0.5, width: (sb.w + 2 * pad) * view.z, height: (sb.h + 2 * pad) * view.z }, ov);
     }
   }
+  if (c && sel.length === 1 && !drag?.kind?.startsWith("draw")) drawClonerHandles(ov, c);
   if (!c || !sel.length) return;
   const b = selBox(c);
   if (!b) return;
@@ -374,6 +375,78 @@ function drawOverlay() {
   const tw = t.length * 5.6 + 10;
   el("rect", { class: "size", x: r.x + r.w / 2 - tw / 2, y: r.y + r.h + 6, width: tw, height: 16, rx: 3 }, ov);
   el("text", { class: "size-t", x: r.x + r.w / 2, y: r.y + r.h + 14 }, ov).textContent = t;
+}
+
+// ---------- cloner handles ----------
+
+// The Cloner that the selection is (or sits inside), and its input's center.
+function clonerFor(id) {
+  const cl = chainOf(id).map(node).find((n) => n?.type === "cloner");
+  if (!cl) return null;
+  const input = childrenOf(cl.id)[0];
+  const c = canvas();
+  if (input === undefined || !c) return null;
+  const b = selBox(c, [input]);
+  if (!b) return null;
+  return { cl, o: { x: b.x + b.w / 2, y: b.y + b.h / 2 } };
+}
+
+function drawClonerHandles(ov, c) {
+  const f = clonerFor(sel[0]);
+  if (!f) return;
+  const { cl, o } = f;
+  const S0 = toScreen(c, o.x, o.y);
+  const knob = (wx, wy, which, title) => {
+    const p = toScreen(c, wx, wy);
+    el("line", { class: "clguide", x1: S0.x, y1: S0.y, x2: p.x, y2: p.y }, ov);
+    const h = el("rect", { class: "clhandle", x: p.x - 5, y: p.y - 5, width: 10, height: 10, rx: 2, transform: `rotate(45 ${p.x} ${p.y})` }, ov);
+    el("title", {}, h).textContent = title;
+    h.addEventListener("pointerdown", (e) => startClonerDrag(e, cl, which, o));
+  };
+  if (cl.mode === "grid") {
+    knob(o.x + cl.dx, o.y, "x", "Drag: X spacing");
+    knob(o.x, o.y + cl.dy, "y", "Drag: Y spacing");
+  } else if (cl.mode === "radial") {
+    const a = ((cl.start ?? 0) * Math.PI) / 180;
+    const vx = o.x - cl.cx, vy = o.y - cl.cy;
+    knob(cl.cx + vx * Math.cos(a) - vy * Math.sin(a), cl.cy + vx * Math.sin(a) + vy * Math.cos(a), "start", "Drag: start angle");
+    const p = toScreen(c, cl.cx, cl.cy);
+    const h = el("circle", { class: "clhandle", cx: p.x, cy: p.y, r: 5 }, ov);
+    el("title", {}, h).textContent = "Drag: center";
+    h.addEventListener("pointerdown", (e) => startClonerDrag(e, cl, "center", o));
+  } else knob(o.x + cl.dx, o.y + cl.dy, "xy", "Drag: offset to the next copy");
+}
+
+function startClonerDrag(e, cl, which, o) {
+  e.stopPropagation();
+  e.preventDefault();
+  drag = { kind: "cloner", node: cl.id, which, o, first: true };
+  board.setPointerCapture(e.pointerId);
+}
+
+function clonerDrag(e, w) {
+  const c = canvas();
+  const cl = node(drag.node);
+  if (!c || !cl) return;
+  const p = { x: snap(w.x - c.x, e), y: snap(w.y - c.y, e) };
+  const o = drag.o;
+  let params;
+  if (drag.which === "xy") {
+    let dx = p.x - o.x, dy = p.y - o.y;
+    if (e.shiftKey) { if (Math.abs(dx) > Math.abs(dy)) dy = 0; else dx = 0; }
+    params = { dx, dy };
+  } else if (drag.which === "x") params = { dx: p.x - o.x };
+  else if (drag.which === "y") params = { dy: p.y - o.y };
+  else if (drag.which === "center") params = { cx: p.x, cy: p.y };
+  else {
+    const a0 = Math.atan2(o.y - cl.cy, o.x - cl.cx), a1 = Math.atan2(w.y - c.y - cl.cy, w.x - c.x - cl.cx);
+    let deg = ((a1 - a0) * 180) / Math.PI;
+    deg = ((deg % 360) + 360) % 360;
+    deg = e.shiftKey ? Math.round(deg / 15) * 15 : Math.round(deg);
+    params = { start: deg };
+  }
+  const k = JSON.stringify(params);
+  if (k !== drag.last) { drag.last = k; push(drag, "set_params", { id: cl.id, params }); }
 }
 
 // Elements for a geometry preview (the core renders the real thing).
@@ -609,6 +682,8 @@ board.addEventListener("pointermove", (e) => {
     penDrag(e, w);
   } else if (drag.kind === "anchor" || drag.kind === "handle") {
     pathDrag(e, w);
+  } else if (drag.kind === "cloner") {
+    clonerDrag(e, w);
   }
 });
 
@@ -1235,6 +1310,7 @@ function opParams(n) {
   const p = n.mode === "grid" ? [["cols", "Columns", 1], ["rows", "Rows", 1], ["dx", "X spacing", 0.25], ["dy", "Y spacing", 0.25]]
     : n.mode === "radial" ? [["count", "Copies", 1], ["start", "Start °", 1], ["cx", "Center X", 0.25], ["cy", "Center Y", 0.25]]
     : [["count", "Copies", 1], ["dx", "X offset", 0.25], ["dy", "Y offset", 0.25]];
+  p.push(["reverse", "First on top", 0]);
   p.push(["occlude", "Hide behind", 0]);
   if (n.occlude) p.push(["gap", "Gap", 0.25]);
   return p;
@@ -1670,7 +1746,7 @@ function opSettings(n, sec) {
     } else sec.appendChild(html(`<div class="note" style="margin-top:10px">Draws both inputs together. Feed it into a Subtract to cut with both.</div>`));
   } else if (n.type === "cloner") {
     const set = (patch, s) => scrubbed("set_params", { id: n.id, params: patch }, s);
-    sec.appendChild(html(`<div class="note" style="margin-top:10px">Repeats its input. The last copy is in front.</div>`));
+    sec.appendChild(html(`<div class="note" style="margin-top:10px">Repeats its input. Drag the handles on the canvas to set the spacing.</div>`));
     sec.appendChild(field("Mode", seg([["linear", "Row"], ["grid", "Grid"], ["radial", "Radial"]], n.mode, (v) => set({ mode: v }))));
     if (n.mode === "grid") {
       sec.appendChild(pair(numField("Col", n.cols, (v, s) => set({ cols: Math.round(v) }, s)), numField("Row", n.rows, (v, s) => set({ rows: Math.round(v) }, s))));
@@ -1682,6 +1758,7 @@ function opSettings(n, sec) {
       sec.appendChild(field("Copies", numField("#", n.count, (v, s) => set({ count: Math.round(v) }, s))));
       sec.appendChild(pair(numField("DX", n.dx, (v, s) => set({ dx: v }, s), { step: 0.25 }), numField("DY", n.dy, (v, s) => set({ dy: v }, s), { step: 0.25 })));
     }
+    sec.appendChild(field("On top", seg([[false, "Last"], [true, "First"]], !!n.reverse, (v) => set({ reverse: v }))));
     sec.appendChild(field("Overlap", seg([[false, "Show all"], [true, "Hide behind"]], n.occlude, (v) => set({ occlude: v }))));
     if (n.occlude) sec.appendChild(field("Gap", numField("px", n.gap, (v, s) => set({ gap: v }, s), { step: 0.25 })));
   } else if (n.type === "group") {

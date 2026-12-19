@@ -269,3 +269,5 @@ input, select { font: inherit; color: var(--fg); }
 .gn .gtoggle { background: var(--graph); border: 1px solid var(--gnode-line); color: var(--gfg); border-radius: 4px; padding: 1px 8px; font: inherit; cursor: pointer; }
 .gn .prow.add .lbl { color: var(--gmuted); font-style: italic; }
 .gn .field input[type="checkbox"] { width: auto; accent-color: var(--accent); }
+#overlay .clguide { stroke: #f5a623; stroke-width: 1; stroke-dasharray: 3 3; pointer-events: none; }
+#overlay .clhandle { fill: #f5a623; stroke: #fff; stroke-width: 1.5; pointer-events: auto; cursor: move; }
