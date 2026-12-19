@@ -36,16 +36,18 @@ const ICON = {
   canvas: svgIcon(`<rect x="4" y="4" width="16" height="16" rx="1"/>`),
   cloner: svgIcon(`<rect x="3" y="3" width="11" height="11" rx="2"/><path d="M17 7h2a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2v-2"/>`),
   isometric: svgIcon(`<path d="M12 3l9 5-9 5-9-5z"/><path d="M3 8v8l9 5 9-5V8"/><path d="M12 13v8"/>`),
+  symmetry: svgIcon(`<path d="M12 3v18" stroke-dasharray="2 2"/><path d="M9 6L4 12l5 6z"/><path d="M15 6l5 6-5 6z"/>`),
   group: svgIcon(`<rect x="3" y="3" width="18" height="18" rx="2" stroke-dasharray="3 3"/><rect x="7" y="7" width="5" height="5" rx="1"/><rect x="12" y="12" width="5" height="5" rx="1"/>`),
 };
-const KIND_ICON = { rect: ICON.rect, ellipse: ICON.ellipse, line: ICON.line, polygon: ICON.polygon, path: ICON.path, instance: ICON.instance, subtract: ICON.subtract, union: ICON.union, cloner: ICON.cloner, isometric: ICON.isometric, group: ICON.group };
-const KIND_COLOR = { shape: "var(--c-input)", instance: "var(--c-out)", boolean: "var(--c-op)", cloner: "#f5a623", isometric: "#f5a623", group: "#8e8e93" };
+const KIND_ICON = { rect: ICON.rect, ellipse: ICON.ellipse, line: ICON.line, polygon: ICON.polygon, path: ICON.path, instance: ICON.instance, subtract: ICON.subtract, union: ICON.union, cloner: ICON.cloner, isometric: ICON.isometric, group: ICON.group, symmetry: ICON.symmetry };
+const KIND_COLOR = { shape: "var(--c-input)", instance: "var(--c-out)", boolean: "var(--c-op)", cloner: "#f5a623", isometric: "#f5a623", group: "#8e8e93", symmetry: "#f5a623" };
 const opInputs = (n) => (n.type === "group" ? [...childrenOf(n.id).map((id) => node(id)?.name ?? "?"), "Add"] : n.type === "boolean" ? (n.op === "subtract" ? ["Base", "Cutter"] : ["A", "B"]) : ["Input"]);
 // The three node types; each picks its mode inside the node.
 const NODE_TYPES = [
   { kind: "boolean", name: "Boolean", icon: () => ICON.subtract, extra: { op: "subtract" } },
   { kind: "cloner", name: "Cloner", icon: () => ICON.cloner, extra: { mode: "linear" } },
   { kind: "isometric", name: "Isometric", icon: () => ICON.isometric, extra: { face: "top" } },
+  { kind: "symmetry", name: "Symmetry", icon: () => ICON.symmetry, extra: { mode: "left-right" } },
   { kind: "group", name: "Group", icon: () => ICON.group, extra: {} },
 ];
 const TOOLS = [
@@ -338,7 +340,7 @@ function drawOverlay() {
       el("rect", { class: "scope", x: o.x + 0.5, y: o.y + 0.5, width: (sb.w + 2 * pad) * view.z, height: (sb.h + 2 * pad) * view.z }, ov);
     }
   }
-  if (c && sel.length === 1 && !drag?.kind?.startsWith("draw")) drawClonerHandles(ov, c);
+  if (c && sel.length === 1 && !drag?.kind?.startsWith("draw")) { drawClonerHandles(ov, c); drawSymmetryHandles(ov, c); }
   if (!c || !sel.length) return;
   const b = selBox(c);
   if (!b) return;
@@ -415,6 +417,35 @@ function drawClonerHandles(ov, c) {
     el("title", {}, h).textContent = "Drag: center";
     h.addEventListener("pointerdown", (e) => startClonerDrag(e, cl, "center", o));
   } else knob(o.x + cl.dx, o.y + cl.dy, "xy", "Drag: offset to the next copy");
+}
+
+// Where a Symmetry's mirror lines run.
+function symmetryLines(n) {
+  if (n.around === "point") return { x0: n.cx, y0: n.cy };
+  if (n.around === "shape") {
+    const input = childrenOf(n.id)[0], c = canvas();
+    const b = input !== undefined && c ? selBox(c, [input]) : null;
+    if (b) return { x0: b.x + b.w / 2, y0: b.y + b.h / 2 };
+  }
+  return { x0: S() / 2, y0: S() / 2 };
+}
+
+function drawSymmetryHandles(ov, c) {
+  const n = chainOf(sel[0]).map(node).find((x) => x?.type === "symmetry");
+  if (!n) return;
+  const { x0, y0 } = symmetryLines(n);
+  const s = S();
+  if (n.mode !== "top-bottom") { const a = toScreen(c, x0, 0), b = toScreen(c, x0, s); el("line", { class: "clguide", x1: a.x, y1: a.y, x2: b.x, y2: b.y }, ov); }
+  if (n.mode !== "left-right") { const a = toScreen(c, 0, y0), b = toScreen(c, s, y0); el("line", { class: "clguide", x1: a.x, y1: a.y, x2: b.x, y2: b.y }, ov); }
+  // The handle sits on the line, at the canvas edge so it doesn't hide the drawing.
+  const hp = n.mode === "top-bottom" ? toScreen(c, 0, y0) : n.mode === "left-right" ? toScreen(c, x0, 0) : toScreen(c, x0, y0);
+  const h = el("rect", { class: "clhandle", x: hp.x - 5, y: hp.y - 5, width: 10, height: 10, rx: 2, transform: `rotate(45 ${hp.x} ${hp.y})` }, ov);
+  el("title", {}, h).textContent = "Drag: move the mirror line";
+  h.addEventListener("pointerdown", (e) => {
+    e.stopPropagation(); e.preventDefault();
+    drag = { kind: "symmetry", node: n.id, x0, y0, first: true };
+    board.setPointerCapture(e.pointerId);
+  });
 }
 
 function startClonerDrag(e, cl, which, o) {
@@ -684,6 +715,14 @@ board.addEventListener("pointermove", (e) => {
     pathDrag(e, w);
   } else if (drag.kind === "cloner") {
     clonerDrag(e, w);
+  } else if (drag.kind === "symmetry") {
+    const c = canvas(), n = node(drag.node);
+    if (c && n) {
+      const p = { x: snap(w.x - c.x, e), y: snap(w.y - c.y, e) };
+      const params = { around: "point", cx: n.mode === "top-bottom" ? drag.x0 : p.x, cy: n.mode === "left-right" ? drag.y0 : p.y };
+      const k = JSON.stringify(params);
+      if (k !== drag.last) { drag.last = k; push(drag, "set_params", { id: n.id, params }); }
+    }
   }
 });
 
@@ -850,6 +889,7 @@ function modifierItems() {
   return [
     { label: "Cloner", action: () => wrap("cloner", { mode: "linear" }) },
     { label: "Isometric", action: () => wrap("isometric", { face: "top" }) },
+    { label: "Symmetry", action: () => wrap("symmetry", { mode: "left-right" }) },
     { sep: true },
   ];
 }
@@ -1298,9 +1338,13 @@ function nodeMeta(n) {
   }
   if (n.type === "boolean") return n.op === "subtract" ? "Cutter leaves a gap" : n.outline ? "Merged into one outline" : "Both drawn together";
   if (n.type === "isometric") return `${n.face[0].toUpperCase() + n.face.slice(1)} face · ${fmt(n.angle)}°`;
+  if (n.type === "symmetry") return `Mirrored ${n.mode === "both" ? "both ways" : n.mode === "top-bottom" ? "top to bottom" : "left to right"} · ${{ canvas: "canvas center", shape: "shape center", point: "custom line" }[n.around]}`;
   if (n.type === "group") { const k = childrenOf(n.id).length; return `${k} layer${k === 1 ? "" : "s"}`; }
   return "";
 }
+
+const SYM_MODES = [["left-right", "Left ↔ Right"], ["top-bottom", "Top ↕ Bottom"], ["both", "Both"]];
+const SYM_AROUND = [["canvas", "Canvas center"], ["shape", "Shape center"], ["point", "Custom"]];
 
 // "sides.1" reads one entry of an array setting.
 function paramOf(n, key) {
@@ -1325,6 +1369,7 @@ function opParams(n) {
     return [["linked", "Same gap all round", 0], ...gaps, ["stubs", "Keep stubs", 0], ["hollow", "Hollow closed shapes", 0]];
   }
   if (n.type === "isometric") return [["angle", "Angle °", 0.5]];
+  if (n.type === "symmetry") return n.around === "point" ? [["cx", "Line X", 0.25], ["cy", "Line Y", 0.25]] : [];
   if (n.type !== "cloner") return [];
   const p = n.mode === "grid" ? [["cols", "Columns", 1], ["rows", "Rows", 1], ["dx", "X spacing", 0.25], ["dy", "Y spacing", 0.25]]
     : n.mode === "radial" ? [["count", "Copies", 1], ["start", "Start °", 1], ["cx", "Center X", 0.25], ["cy", "Center Y", 0.25]]
@@ -1344,7 +1389,7 @@ function renderGraph() {
   for (const n of graphNodes()) {
     const leaf = isLeaf(n);
     const color = KIND_COLOR[n.type];
-    const kindName = n.type === "shape" ? n.geom.shape === "polygon" && n.geom.sides === 3 ? "Triangle" : n.geom.shape[0].toUpperCase() + n.geom.shape.slice(1) : n.type === "instance" ? "Asset" : n.type === "boolean" ? (n.op === "subtract" ? "Subtract" : "Union") : n.type === "cloner" ? { linear: "Row", grid: "Grid", radial: "Radial" }[n.mode] : n.type === "group" ? "Group" : n.face[0].toUpperCase() + n.face.slice(1) + " face";
+    const kindName = n.type === "shape" ? n.geom.shape === "polygon" && n.geom.sides === 3 ? "Triangle" : n.geom.shape[0].toUpperCase() + n.geom.shape.slice(1) : n.type === "instance" ? "Asset" : n.type === "boolean" ? (n.op === "subtract" ? "Subtract" : "Union") : n.type === "cloner" ? { linear: "Row", grid: "Grid", radial: "Radial" }[n.mode] : n.type === "group" ? "Group" : n.type === "symmetry" ? { "left-right": "Left ↔ Right", "top-bottom": "Top ↕ Bottom", both: "Both" }[n.mode] : n.face[0].toUpperCase() + n.face.slice(1) + " face";
     let body = `<div class="thumbrow"><span class="big">${thumb(n.id)}</span><span class="meta">${esc(nodeMeta(n))}</span></div>`;
     body += `<div class="prow out"><span class="lbl" style="text-align:right">${leaf ? "Shape" : "Result"}</span><span class="port out" data-node="${n.id}"></span></div>`;
     if (n.type === "group") {
@@ -1354,9 +1399,11 @@ function renderGraph() {
         return `<div class="prow ${last ? "add" : ""}"><span class="port in ${last ? "" : "on"}" data-node="${n.id}" data-port="${i}"></span><span class="lbl">${esc(nm)}</span></div>`;
       }).join("");
     } else if (!leaf) {
-      const modes = n.type === "boolean" ? [["subtract", "Subtract"], ["union", "Union"]] : n.type === "cloner" ? [["linear", "Linear"], ["grid", "Grid"], ["radial", "Radial"]] : [["top", "Top"], ["left", "Left"], ["right", "Right"]];
-      const key = n.type === "boolean" ? "op" : n.type === "cloner" ? "mode" : "face";
-      body += `<div class="field"><span>${n.type === "isometric" ? "Face" : "Mode"}</span><select data-act="mode" data-key="${key}">${modes.map(([v, l]) => `<option value="${v}" ${n[key] === v ? "selected" : ""}>${l}</option>`).join("")}</select></div>`;
+      const modes = n.type === "boolean" ? [["subtract", "Subtract"], ["union", "Union"]] : n.type === "cloner" ? [["linear", "Linear"], ["grid", "Grid"], ["radial", "Radial"]] : n.type === "symmetry" ? SYM_MODES : [["top", "Top"], ["left", "Left"], ["right", "Right"]];
+      const key = n.type === "boolean" ? "op" : n.type === "isometric" ? "face" : "mode";
+      const select = (label, key, modes) => `<div class="field"><span>${label}</span><select data-act="mode" data-key="${key}">${modes.map(([v, l]) => `<option value="${v}" ${n[key] === v ? "selected" : ""}>${l}</option>`).join("")}</select></div>`;
+      body += select(n.type === "isometric" ? "Face" : n.type === "symmetry" ? "Mirror" : "Mode", key, modes);
+      if (n.type === "symmetry") body += select("Line at", "around", SYM_AROUND);
       const names = opInputs(n);
       body += names.map((nm, i) => {
         const on = P.edges.some((e) => e.to === n.id && e.port === i);
@@ -1373,8 +1420,7 @@ function renderGraph() {
       <div class="hd"><span class="chip" style="background:${color}"></span><span>${esc(n.name)}</span><span class="k">${kindName}</span></div>
       <div class="bd">${body}</div></div>`);
     host.appendChild(div);
-    const mode = div.querySelector('[data-act="mode"]');
-    if (mode) {
+    for (const mode of div.querySelectorAll('[data-act="mode"]')) {
       mode.addEventListener("pointerdown", (e) => e.stopPropagation());
       mode.addEventListener("keydown", (e) => e.stopPropagation());
       mode.addEventListener("change", () => run("set_params", { id: n.id, params: { [mode.dataset.key]: mode.value } }));
@@ -1622,7 +1668,7 @@ function renderNodeList() {
   };
   for (const t of NODE_TYPES) item(sec, t.kind, t.name, t.extra);
   host.appendChild(sec);
-  host.appendChild(html(`<div class="ngroup"><h3>Tip</h3><div style="padding:0 10px;color:var(--gmuted);line-height:1.5">Each node picks its mode inside: Boolean (subtract, union), Cloner (linear, grid, radial), Isometric (top, left, right). Group (⌘G) bundles shapes so other nodes treat them as one. Select shapes on the canvas and right-click to wire them for you.</div></div>`));
+  host.appendChild(html(`<div class="ngroup"><h3>Tip</h3><div style="padding:0 10px;color:var(--gmuted);line-height:1.5">Each node picks its mode inside: Boolean (subtract, union), Cloner (linear, grid, radial), Isometric (top, left, right), Symmetry (left-right, top-bottom, both). Group (⌘G) bundles shapes so other nodes treat them as one. Select shapes on the canvas and right-click to wire them for you.</div></div>`));
 }
 
 function startPaletteDrag(e, kind, name, extra = {}) {
@@ -1802,6 +1848,15 @@ function opSettings(n, sec) {
     if (n.occlude) sec.appendChild(field("Gap", numField("px", n.gap, (v, s) => set({ gap: v }, s), { step: 0.25 })));
   } else if (n.type === "group") {
     sec.appendChild(html(`<div class="note" style="margin-top:10px">${esc(nodeMeta(n))}, kept as they are. Nodes it feeds treat them as one shape. Double-click on the canvas to edit inside; Esc steps back out.</div>`));
+  } else if (n.type === "symmetry") {
+    const set = (patch, s) => scrubbed("set_params", { id: n.id, params: patch }, s);
+    sec.appendChild(html(`<div class="note" style="margin-top:10px">Draws its input plus a mirrored copy that follows every edit. Drag the orange handle on the canvas to move the mirror line.</div>`));
+    sec.appendChild(field("Mirror", seg([["left-right", "↔"], ["top-bottom", "↕"], ["both", "Both"]], n.mode, (v) => set({ mode: v }))));
+    sec.appendChild(field("Line at", seg([["canvas", "Canvas"], ["shape", "Shape"], ["point", "Point"]], n.around, (v) => {
+      const { x0, y0 } = symmetryLines(n);
+      set(v === "point" ? { around: v, cx: x0, cy: y0 } : { around: v });
+    })));
+    if (n.around === "point") sec.appendChild(pair(numField("X", n.cx, (v, s) => set({ cx: v }, s), { step: 0.25 }), numField("Y", n.cy, (v, s) => set({ cy: v }, s), { step: 0.25 })));
   } else if (n.type === "isometric") {
     const set = (patch, s) => scrubbed("set_params", { id: n.id, params: patch }, s);
     sec.appendChild(html(`<div class="note" style="margin-top:10px">Lays its input onto a face of an isometric cube, about its center. The shapes underneath stay editable.</div>`));
@@ -1815,7 +1870,7 @@ function opSettings(n, sec) {
 // settings are at hand without finding the node.
 function ancestorSections() {
   if (sel.length !== 1) return [];
-  return chainOf(sel[0]).slice(1).map(node).filter((a) => a && ["boolean", "cloner", "isometric"].includes(a.type)).map((a) => {
+  return chainOf(sel[0]).slice(1).map(node).filter((a) => a && ["boolean", "cloner", "isometric", "symmetry"].includes(a.type)).map((a) => {
     const sec = html(`<div class="sec"><h3><span class="ico" style="width:14px;height:14px;display:inline-grid">${KIND_ICON[a.type === "boolean" ? a.op : a.type] ?? ""}</span>${esc(a.name)}<span class="k">applied to this</span></h3></div>`);
     sec.querySelectorAll(".ico svg").forEach((s) => { s.style.width = "14px"; s.style.height = "14px"; s.style.fill = "none"; s.style.stroke = "currentColor"; s.style.strokeWidth = 2; });
     opSettings(a, sec);
@@ -1859,7 +1914,7 @@ function selectionSection(c) {
   const btns = html(`<div class="btns"></div>`);
   const add = (label, fn, cls = "btn") => { const bt = html(`<button class="${cls}">${label}</button>`); bt.onclick = fn; btns.appendChild(bt); };
   if (rootsOf(sel).length >= 2) add("Boolean", () => combine("subtract"));
-  if (rootsOf(sel).length === 1) { add("Cloner", () => wrap("cloner", { mode: "linear" })); add("Isometric", () => wrap("isometric", { face: "top" })); }
+  if (rootsOf(sel).length === 1) { add("Cloner", () => wrap("cloner", { mode: "linear" })); add("Isometric", () => wrap("isometric", { face: "top" })); add("Symmetry", () => wrap("symmetry", { mode: "left-right" })); }
   add("Group", groupSel);
   if (n?.type === "group") add("Ungroup", ungroupSel);
   if (n) add("Save as asset", () => saveAsset(n.id));

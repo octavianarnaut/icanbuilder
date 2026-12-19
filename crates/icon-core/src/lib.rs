@@ -456,6 +456,10 @@ pub enum NodeKind {
     /// Projects its input onto an isometric face ("top", "left", "right"),
     /// about the input's center. `angle` is the slope of the receding axes.
     Isometric { face: String, angle: f64 },
+    /// Mirrors its input: "left-right" (across a vertical line), "top-bottom"
+    /// (across a horizontal line) or "both". The mirror lines go through
+    /// the canvas center ("canvas"), the input's center ("shape") or cx, cy ("point").
+    Symmetry { mode: String, around: String, cx: f64, cy: f64 },
     /// Bundles any number of inputs into one output without changing them:
     /// downstream nodes treat the group as one shape. Input 0 draws at the
     /// back. `open`: the node editor shows the members.
@@ -485,7 +489,7 @@ impl NodeKind {
     pub fn inputs(&self) -> u32 {
         match self {
             NodeKind::Boolean { .. } => 2,
-            NodeKind::Cloner { .. } | NodeKind::Isometric { .. } => 1,
+            NodeKind::Cloner { .. } | NodeKind::Isometric { .. } | NodeKind::Symmetry { .. } => 1,
             NodeKind::Group { .. } => GROUP_MAX,
             _ => 0,
         }
@@ -537,6 +541,12 @@ impl NodeKind {
                 cy: (cy * 4.0).round() / 4.0,
                 occlude,
                 gap: ((gap * 4.0).round() / 4.0).clamp(0.0, 8.0),
+            },
+            NodeKind::Symmetry { mode, around, cx, cy } => NodeKind::Symmetry {
+                mode: if ["left-right", "top-bottom", "both"].contains(&mode.as_str()) { mode } else { "left-right".into() },
+                around: if ["canvas", "shape", "point"].contains(&around.as_str()) { around } else { "canvas".into() },
+                cx: (cx * 4.0).round() / 4.0,
+                cy: (cy * 4.0).round() / 4.0,
             },
             NodeKind::Isometric { face, angle } => NodeKind::Isometric {
                 face: if ["top", "left", "right"].contains(&face.as_str()) { face } else { "top".into() },
@@ -810,6 +820,11 @@ impl Project {
                         *v = (*v * k * 4.0).round() / 4.0;
                     }
                 }
+                if let NodeKind::Symmetry { cx, cy, .. } = &mut n.kind {
+                    for v in [cx, cy] {
+                        *v = (*v * k * 4.0).round() / 4.0;
+                    }
+                }
             }
             for c in &mut self.canvases {
                 c.x = (c.x * k).round();
@@ -919,6 +934,7 @@ impl Project {
             NodeKind::Cloner { .. } => "Cloner",
             NodeKind::Isometric { .. } => "Isometric",
             NodeKind::Group { .. } => "Group",
+            NodeKind::Symmetry { .. } => "Symmetry",
             _ => "Boolean",
         };
         let kind = kind.clamped();
@@ -1234,7 +1250,7 @@ impl Project {
                     *left += dx;
                     *top += dy;
                 }
-                NodeKind::Cloner { cx, cy, .. } => {
+                NodeKind::Cloner { cx, cy, .. } | NodeKind::Symmetry { cx, cy, .. } => {
                     *cx += dx;
                     *cy += dy;
                 }
@@ -1268,10 +1284,23 @@ impl Project {
     /// Moves shapes (or everything under an operation) by (dx, dy) canvas px.
     pub fn move_shapes(&mut self, ids: &[u32], dx: f64, dy: f64) -> Result<(), Error> {
         // Radial cloners turn around a point that moves with their shapes.
+        let half = self.settings.size / 2.0;
         for id in self.subtree(ids) {
-            if let NodeKind::Cloner { cx, cy, .. } = &mut self.node_mut(id)?.kind {
-                *cx += dx;
-                *cy += dy;
+            match &mut self.node_mut(id)?.kind {
+                NodeKind::Cloner { cx, cy, .. } => {
+                    *cx += dx;
+                    *cy += dy;
+                }
+                // Moving a whole mirrored shape moves its mirror line along.
+                NodeKind::Symmetry { around, cx, cy, .. } if around != "shape" => {
+                    if around == "canvas" {
+                        (*cx, *cy) = (half, half);
+                        *around = "point".into();
+                    }
+                    *cx += dx;
+                    *cy += dy;
+                }
+                _ => {}
             }
         }
         for id in self.leaves_under(ids) {
@@ -1474,6 +1503,27 @@ impl Project {
                         out.extend(upper);
                         out
                     }
+                    NodeKind::Symmetry { mode, around, cx, cy } => {
+                        let (x0, y0) = match around.as_str() {
+                            "shape" => {
+                                let mut b = Bbox::empty();
+                                lower.iter().for_each(|p| b.union(p.path.bbox()));
+                                if b.is_empty() {
+                                    return lower;
+                                }
+                                (b.x + b.w / 2.0, b.y + b.h / 2.0)
+                            }
+                            "point" => (*cx, *cy),
+                            _ => (self.settings.size / 2.0, self.settings.size / 2.0),
+                        };
+                        let maps: Vec<Affine> = match mode.as_str() {
+                            "top-bottom" => vec![Affine::mirror(None, Some(y0))],
+                            "both" => vec![Affine::mirror(Some(x0), None), Affine::mirror(None, Some(y0)), Affine::mirror(Some(x0), Some(y0))],
+                            _ => vec![Affine::mirror(Some(x0), None)],
+                        };
+                        let mirrored: Vec<Piece> = maps.iter().flat_map(|m| lower.iter().map(move |p| p.mapped(m))).collect();
+                        lower.into_iter().chain(mirrored).collect()
+                    }
                     NodeKind::Isometric { face, angle } => {
                         let mut b = Bbox::empty();
                         lower.iter().for_each(|p| b.union(p.path.bbox()));
@@ -1536,6 +1586,7 @@ impl Project {
             NodeKind::Cloner { .. } => "cloner",
             NodeKind::Isometric { .. } => "isometric",
             NodeKind::Group { .. } => "group",
+            NodeKind::Symmetry { .. } => "symmetry",
         };
         let children = match t {
             Tree::Leaf { .. } => vec![],

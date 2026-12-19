@@ -540,3 +540,37 @@ fn union_as_outline_merges_areas_and_rounds_the_result() {
     let b = pieces[0].path.bbox();
     assert!(b.x > 3.0 && b.x < 5.0 && (b.y + b.h - 21.0).abs() < 1e-6, "{b:?}");
 }
+
+#[test]
+fn symmetry_mirrors_its_input_live() {
+    let (mut p, c) = one();
+    let r = p.add_shape(c, rect(3.0, 4.0, 6.0, 5.0)).unwrap();
+    let s = p.add_op(c, NodeKind::Symmetry { mode: "left-right".into(), around: "canvas".into(), cx: 12.0, cy: 12.0 }, 300.0, 0.0).unwrap();
+    p.connect(r, s, 0).unwrap();
+    let boxes = |p: &Project| {
+        let mut v: Vec<(f64, f64, f64, f64)> = p
+            .resolve(&p.eval(s, 0).unwrap(), false)
+            .iter()
+            .map(|x| {
+                let b = x.path.bbox();
+                let q = |v: f64| (v * 1000.0).round() / 1000.0;
+                (q(b.x), q(b.y), q(b.w), q(b.h))
+            })
+            .collect();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v
+    };
+    assert_eq!(boxes(&p), vec![(3.0, 4.0, 6.0, 5.0), (15.0, 4.0, 6.0, 5.0)]);
+    // Arcs stay arcs (rounded corners mirror exactly).
+    let pieces = p.resolve(&p.eval(s, 0).unwrap(), false);
+    assert!(pieces[1].path.segs.iter().any(|x| matches!(x, Seg::Arc { .. })));
+    // Editing the original moves the mirror the other way.
+    p.move_shapes(&[r], 1.0, 0.0).unwrap();
+    assert_eq!(boxes(&p), vec![(4.0, 4.0, 6.0, 5.0), (14.0, 4.0, 6.0, 5.0)]);
+    // Both axes: four quadrants.
+    let mut k = p.node(s).unwrap().kind.clone();
+    if let NodeKind::Symmetry { mode, .. } = &mut k { *mode = "both".into(); }
+    p.set_kind(s, k).unwrap();
+    assert_eq!(boxes(&p).len(), 4);
+    assert!(boxes(&p).contains(&(14.0, 15.0, 6.0, 5.0)));
+}

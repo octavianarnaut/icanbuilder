@@ -85,6 +85,12 @@ impl App {
                     "cloner" => NodeKind::cloner(a["mode"].as_str().unwrap_or("linear"), p.settings.size),
                     "isometric" => NodeKind::Isometric { face: a["face"].as_str().unwrap_or("top").into(), angle: 30.0 },
                     "group" => NodeKind::Group { open: true },
+                    "symmetry" => NodeKind::Symmetry {
+                        mode: a["mode"].as_str().unwrap_or("left-right").into(),
+                        around: "canvas".into(),
+                        cx: p.settings.size / 2.0,
+                        cy: p.settings.size / 2.0,
+                    },
                     k => return Err(format!("unknown operation {k}")),
                 };
                 ret = r(p.add_op(u("canvas")?, kind, f("x")?, f("y")?))?;

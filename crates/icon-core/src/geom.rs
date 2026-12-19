@@ -224,6 +224,20 @@ impl Affine {
         (self.a - 1.0).abs() < 1e-12 && self.b.abs() < 1e-12 && self.c.abs() < 1e-12 && (self.d - 1.0).abs() < 1e-12
     }
     /// (scale, rotation) when the map keeps circles round and isn't mirrored.
+    /// Mirror across the vertical line x = `x0` and/or the horizontal line y = `y0`.
+    pub fn mirror(x0: Option<f64>, y0: Option<f64>) -> Affine {
+        let (a, e) = x0.map_or((1.0, 0.0), |x| (-1.0, 2.0 * x));
+        let (d, f) = y0.map_or((1.0, 0.0), |y| (-1.0, 2.0 * y));
+        Affine { a, b: 0.0, c: 0.0, d, e, f }
+    }
+    /// A mirror (with uniform scale): (scale, angle of the mirror's φ).
+    fn reflection(&self) -> Option<(f64, f64)> {
+        if (self.a + self.d).abs() < 1e-9 && (self.b - self.c).abs() < 1e-9 {
+            Some((self.a.hypot(self.b), self.b.atan2(self.a)))
+        } else {
+            None
+        }
+    }
     fn similarity(&self) -> Option<(f64, f64)> {
         if (self.a - self.d).abs() < 1e-9 && (self.b + self.c).abs() < 1e-9 {
             Some((self.a.hypot(self.b), self.b.atan2(self.a)))
@@ -257,6 +271,11 @@ impl Seg {
             Seg::Cubic(a, b, c, d) => vec![Seg::Cubic(m.apply(a), m.apply(b), m.apply(c), m.apply(d))],
             Seg::Arc { c, r, a0, sweep } => match m.similarity() {
                 Some((s, rot)) => vec![Seg::Arc { c: m.apply(c), r: r * s, a0: a0 + rot, sweep }],
+                // A mirror turns angle θ into φ − θ and runs the arc the other way.
+                None if m.reflection().is_some() => {
+                    let (s, phi) = m.reflection().unwrap();
+                    vec![Seg::Arc { c: m.apply(c), r: r * s, a0: phi - a0, sweep: -sweep }]
+                }
                 None => Self::arc_cubics(c, r, a0, sweep).iter().flat_map(|s| s.affine(m)).collect(),
             },
         }
