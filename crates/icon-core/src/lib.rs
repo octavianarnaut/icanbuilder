@@ -14,7 +14,7 @@ pub mod api;
 pub mod geom;
 pub mod store;
 
-use geom::{fmt, knockout, parse_d, pt, Affine, Bbox, Path, Pt, Seg};
+use geom::{fmt, knockout, knockout_with, parse_d, pt, Affine, Bbox, Cut, Path, Pt, Seg};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -395,7 +395,24 @@ pub enum NodeKind {
     Instance { asset: u32, left: f64, top: f64, scale: f64 },
     /// Boolean of two inputs. "subtract": input 0 is the base, input 1 the
     /// cutter, which leaves `gap` of space in the base. "union": both drawn as they are.
-    Boolean { op: String, gap: f64 },
+    /// Subtract options: `linked` uses `gap` on every side, else `sides`
+    /// (left, right, top, bottom; 0 = join there). `stubs` keeps ends the
+    /// cut would shorten below `stub` px. `hollow`: closed cutters are empty
+    /// inside, so nothing shows through.
+    Boolean {
+        op: String,
+        gap: f64,
+        #[serde(default = "yes")]
+        linked: bool,
+        #[serde(default = "one_each")]
+        sides: [f64; 4],
+        #[serde(default = "yes")]
+        stubs: bool,
+        #[serde(default = "two")]
+        stub: f64,
+        #[serde(default)]
+        hollow: bool,
+    },
     /// Repeats its input: "linear" (count copies, each moved by dx, dy),
     /// "grid" (cols × rows, dx and dy apart) or "radial" (count copies turned
     /// around cx, cy, the first turned by `start` degrees). With `occlude`, copies in front hide the ones behind,
@@ -429,6 +446,19 @@ pub enum NodeKind {
     },
 }
 
+fn yes() -> bool {
+    true
+}
+fn one_each() -> [f64; 4] {
+    [DEFAULT_GAP; 4]
+}
+fn two() -> f64 {
+    2.0
+}
+
+/// Least gap a kept stub keeps from the cutter.
+const STUB_GAP: f64 = 0.5;
+
 /// Most inputs a group takes.
 pub const GROUP_MAX: u32 = 256;
 
@@ -442,11 +472,14 @@ impl NodeKind {
         }
     }
 
+    pub fn boolean(op: &str) -> NodeKind {
+        NodeKind::Boolean { op: op.into(), gap: DEFAULT_GAP, linked: true, sides: one_each(), stubs: true, stub: two(), hollow: false }
+    }
     pub fn subtract() -> NodeKind {
-        NodeKind::Boolean { op: "subtract".into(), gap: DEFAULT_GAP }
+        NodeKind::boolean("subtract")
     }
     pub fn union() -> NodeKind {
-        NodeKind::Boolean { op: "union".into(), gap: DEFAULT_GAP }
+        NodeKind::boolean("union")
     }
     fn is_subtract(&self) -> bool {
         matches!(self, NodeKind::Boolean { op, .. } if op == "subtract")
@@ -490,10 +523,18 @@ impl NodeKind {
                 face: if ["top", "left", "right"].contains(&face.as_str()) { face } else { "top".into() },
                 angle: angle.clamp(5.0, 60.0),
             },
-            NodeKind::Boolean { op, gap } => NodeKind::Boolean {
-                op: if op == "union" { op } else { "subtract".into() },
-                gap: ((gap * 4.0).round() / 4.0).clamp(0.0, 8.0),
-            },
+            NodeKind::Boolean { op, gap, linked, sides, stubs, stub, hollow } => {
+                let q = |v: f64| ((v * 4.0).round() / 4.0).clamp(0.0, 8.0);
+                NodeKind::Boolean {
+                    op: if op == "union" { op } else { "subtract".into() },
+                    gap: q(gap),
+                    linked,
+                    sides: sides.map(q),
+                    stubs,
+                    stub: q(stub),
+                    hollow,
+                }
+            }
             k => k,
         }
     }
@@ -1372,12 +1413,18 @@ impl Project {
                 let lower = parts.next().unwrap_or_default();
                 let upper = parts.next().unwrap_or_default();
                 match kind {
-                    NodeKind::Boolean { op, gap } if op == "subtract" => {
+                    NodeKind::Boolean { op, gap, linked, sides, stubs, stub, hollow } if op == "subtract" => {
                         let cutters: Vec<Seg> = upper.iter().flat_map(|p| p.path.segs.iter().copied()).collect();
-                        let clearance = self.settings.stroke + gap;
+                        let stroke = self.settings.stroke;
+                        // A side with no gap joins: nothing is cut there.
+                        let side = |g: f64| if g <= 0.0 { 0.0 } else { stroke + g };
+                        let sides = if *linked { [side(*gap); 4] } else { sides.map(side) };
+                        let regions: Vec<Vec<Pt>> =
+                            if *hollow { upper.iter().filter(|p| p.path.closed).map(|p| p.path.polygon()).collect() } else { vec![] };
+                        let cut = Cut { sides, regions: &regions, stub: (*stubs && *stub > 0.0).then_some((*stub, stroke + STUB_GAP)) };
                         let mut out: Vec<Piece> = lower
                             .into_iter()
-                            .flat_map(|p| match knockout(&p.path, &cutters, clearance, &[]) {
+                            .flat_map(|p| match knockout_with(&p.path, &cutters, &cut) {
                                 None => vec![p],
                                 Some(parts) => parts.into_iter().map(|path| Piece { shape: p.shape, path, clean: None }).collect(),
                             })

@@ -120,6 +120,55 @@ impl Seg {
         }
     }
 
+    /// The point of this segment closest to `p`.
+    pub fn closest(&self, p: Pt) -> Pt {
+        match *self {
+            Seg::Line(a, b) => {
+                let ab = b.sub(a);
+                let l2 = ab.dot(ab);
+                let t = if l2 == 0.0 { 0.0 } else { (p.sub(a).dot(ab) / l2).clamp(0.0, 1.0) };
+                a.add(ab.mul(t))
+            }
+            Seg::Arc { c, r, a0, sweep } => {
+                let theta = (p.y - c.y).atan2(p.x - c.x);
+                let u = ((theta - a0) * sweep.signum()).rem_euclid(TAU);
+                if sweep.abs() >= TAU - 1e-9 || u <= sweep.abs() {
+                    pt(c.x + r * theta.cos(), c.y + r * theta.sin())
+                } else {
+                    let (s0, s1) = (self.at(0.0), self.at(1.0));
+                    if p.dist(s0) <= p.dist(s1) { s0 } else { s1 }
+                }
+            }
+            Seg::Cubic(..) => {
+                let n = 32;
+                let mut best = (0.0, f64::INFINITY);
+                for k in 0..=n {
+                    let t = k as f64 / n as f64;
+                    let d = p.dist(self.at(t));
+                    if d < best.1 {
+                        best = (t, d);
+                    }
+                }
+                let (mut lo, mut hi) = ((best.0 - 1.0 / n as f64).max(0.0), (best.0 + 1.0 / n as f64).min(1.0));
+                for _ in 0..24 {
+                    let m1 = lo + (hi - lo) / 3.0;
+                    let m2 = hi - (hi - lo) / 3.0;
+                    if p.dist(self.at(m1)) < p.dist(self.at(m2)) { hi = m2 } else { lo = m1 }
+                }
+                self.at((lo + hi) / 2.0)
+            }
+        }
+    }
+
+    /// The same segment, run the other way.
+    pub fn reversed(&self) -> Seg {
+        match *self {
+            Seg::Line(a, b) => Seg::Line(b, a),
+            Seg::Arc { c, r, a0, sweep } => Seg::Arc { c, r, a0: a0 + sweep, sweep: -sweep },
+            Seg::Cubic(a, b, c, d) => Seg::Cubic(d, c, b, a),
+        }
+    }
+
     pub fn sub(&self, t0: f64, t1: f64) -> Seg {
         match *self {
             Seg::Line(..) => Seg::Line(self.at(t0), self.at(t1)),
@@ -366,10 +415,6 @@ impl Path {
     }
 }
 
-fn min_dist(p: Pt, cutters: &[Seg]) -> f64 {
-    cutters.iter().map(|s| s.dist(p)).fold(f64::INFINITY, f64::min)
-}
-
 /// Even-odd point in polygon.
 pub fn inside(poly: &[Pt], p: Pt) -> bool {
     let mut inside = false;
@@ -398,26 +443,106 @@ const STEP: f64 = 0.05;
 /// Anything inside one of `regions` (filled shapes in front) goes too.
 /// Returns `None` when nothing is removed.
 pub fn knockout(path: &Path, cutters: &[Seg], clearance: f64, regions: &[Vec<Pt>]) -> Option<Vec<Path>> {
+    knockout_with(path, cutters, &Cut { sides: [clearance; 4], regions, stub: None })
+}
+
+/// How a cut behaves.
+pub struct Cut<'a> {
+    /// Clearance (centerline to centerline) on the cutter's left, right,
+    /// top and bottom. 0 = no cut on that side: the shapes join there.
+    pub sides: [f64; 4],
+    /// Anything inside these polygons goes too.
+    pub regions: &'a [Vec<Pt>],
+    /// Keep short ends: (min length, least clearance). An end of the path
+    /// that the cut would shorten below `min length` is kept, as long as
+    /// it stays `least clearance` away from the cutters.
+    pub stub: Option<(f64, f64)>,
+}
+
+impl Cut<'_> {
+    /// Clearance needed at `p`, given its nearest cutter point `q`: each
+    /// side's value, blended by direction.
+    fn clearance(&self, p: Pt, q: Pt) -> f64 {
+        let [l, r, t, b] = self.sides;
+        if l == r && r == t && t == b {
+            return l;
+        }
+        let v = p.sub(q);
+        let d2 = v.dot(v);
+        if d2 < 1e-12 {
+            return l.max(r).max(t).max(b);
+        }
+        let cx = if v.x < 0.0 { l } else { r };
+        let cy = if v.y < 0.0 { t } else { b };
+        (cx * v.x * v.x + cy * v.y * v.y) / d2
+    }
+    fn nearest(p: Pt, cutters: &[Seg]) -> (f64, Pt) {
+        let mut best = (f64::INFINITY, p);
+        for s in cutters {
+            let q = s.closest(p);
+            let d = p.dist(q);
+            if d < best.0 {
+                best = (d, q);
+            }
+        }
+        best
+    }
+    fn ok(&self, p: Pt, cutters: &[Seg], cap: Option<f64>) -> bool {
+        if self.regions.iter().any(|r| inside(r, p)) {
+            return false;
+        }
+        let (d, q) = Self::nearest(p, cutters);
+        let c = self.clearance(p, q);
+        d >= cap.map_or(c, |k| c.min(k))
+    }
+}
+
+/// From the start of `path`, the longest run (up to `max_len`) whose every
+/// point passes `ok`, as (segment, t0, t1) pieces; None if the start fails.
+fn run_from_start(path: &Path, max_len: f64, ok: &dyn Fn(Pt) -> bool) -> Option<(Vec<(usize, f64, f64)>, f64)> {
+    let first = path.segs.first()?;
+    if !ok(first.at(0.0)) {
+        return None;
+    }
+    let mut out = vec![];
+    let mut len = 0.0;
+    for (i, s) in path.segs.iter().enumerate() {
+        let n = ((s.len() / STEP).ceil() as usize).max(8);
+        let mut prev = s.at(0.0);
+        for j in 1..=n {
+            let t = j as f64 / n as f64;
+            let p = s.at(t);
+            let step = prev.dist(p);
+            if !ok(p) || len + step > max_len {
+                out.push((i, 0.0, (j - 1) as f64 / n as f64));
+                return Some((out, len));
+            }
+            len += step;
+            prev = p;
+        }
+        out.push((i, 0.0, 1.0));
+    }
+    Some((out, len))
+}
+
+pub fn knockout_with(path: &Path, cutters: &[Seg], cut: &Cut) -> Option<Vec<Path>> {
     if cutters.is_empty() {
         return None;
     }
-    let keep = |s: &Seg, t: f64| {
-        let p = s.at(t);
-        min_dist(p, cutters) >= clearance && !regions.iter().any(|r| inside(r, p))
-    };
+    let keep = |s: &Seg, t: f64| cut.ok(s.at(t), cutters, None);
     let mut pieces: Vec<(usize, f64, f64)> = vec![];
-    let mut cut = false;
+    let mut any_cut = false;
     for (i, s) in path.segs.iter().enumerate() {
         let n = ((s.len() / STEP).ceil() as usize).max(8);
         let mut prev_t = 0.0;
         let mut prev_k = keep(s, 0.0);
         let mut start = if prev_k { Some(0.0) } else { None };
-        cut |= !prev_k;
+        any_cut |= !prev_k;
         for j in 1..=n {
             let t = j as f64 / n as f64;
             let k = keep(s, t);
             if k != prev_k {
-                cut = true;
+                any_cut = true;
                 let (mut lo, mut hi) = (prev_t, t);
                 for _ in 0..40 {
                     let m = (lo + hi) / 2.0;
@@ -436,7 +561,7 @@ pub fn knockout(path: &Path, cutters: &[Seg], clearance: f64, regions: &[Vec<Pt>
             pieces.push((i, s0, 1.0));
         }
     }
-    if !cut {
+    if !any_cut {
         return None;
     }
 
@@ -460,13 +585,52 @@ pub fn knockout(path: &Path, cutters: &[Seg], clearance: f64, regions: &[Vec<Pt>
         }
     }
 
-    Some(
-        chains
-            .into_iter()
-            .map(|c| Path { segs: c.iter().map(|&(i, a, b)| path.segs[i].sub(a, b)).collect(), closed: false })
-            .filter(|p| p.len() >= MIN_PIECE)
-            .collect(),
-    )
+    let mut out: Vec<Path> = chains
+        .into_iter()
+        .map(|c| Path { segs: c.iter().map(|&(i, a, b)| path.segs[i].sub(a, b)).collect(), closed: false })
+        .filter(|p| p.len() >= MIN_PIECE)
+        .collect();
+
+    // Keep stubs: an end the cut shortened (or removed) comes back, squeezed
+    // closer to the cutter, up to the minimum length.
+    if let (Some((min_len, least)), false) = (cut.stub, path.closed) {
+        let ok = |p: Pt| cut.ok(p, cutters, Some(least));
+        let to_path = |run: &[(usize, f64, f64)], segs: &[Seg]| Path { segs: run.iter().map(|&(i, a, b)| segs[i].sub(a, b)).collect(), closed: false };
+        let rev = Path { segs: path.segs.iter().rev().map(Seg::reversed).collect(), closed: false };
+        let total = path.len();
+        let head = run_from_start(path, min_len, &ok);
+        let tail = run_from_start(&rev, min_len, &ok);
+        let (start, end) = (path.segs[0].at(0.0), path.segs[path.segs.len() - 1].at(1.0));
+        let near = |a: Pt, b: Pt| a.dist(b) < 1e-6;
+        let add = |run: Option<(Vec<(usize, f64, f64)>, f64)>, segs: &[Seg], at: Pt, out: &mut Vec<Path>| {
+            let Some((run, len)) = run else { return };
+            // An end piece already at least this long stays as it is.
+            let existing = out.iter().position(|p| near(p.segs[0].at(0.0), at) || near(p.segs[p.segs.len() - 1].at(1.0), at));
+            if let Some(k) = existing {
+                if out[k].len() >= len {
+                    return;
+                }
+                out.remove(k);
+            }
+            let mut p = to_path(&run, segs);
+            if p.segs.is_empty() || len < 1e-6 {
+                // Too tight for a dash: a dot.
+                p = Path { segs: vec![Seg::Line(at, at)], closed: false };
+            }
+            out.push(p);
+        };
+        let both = head.as_ref().map_or(0.0, |h| h.1) + tail.as_ref().map_or(0.0, |t| t.1) >= total - 1e-6;
+        if both {
+            // The whole path is one short stub: keep the longer end.
+            let h = head.as_ref().map_or(-1.0, |h| h.1);
+            let t = tail.as_ref().map_or(-1.0, |t| t.1);
+            if h >= t { add(head, &path.segs, start, &mut out) } else { add(tail, &rev.segs, end, &mut out) }
+        } else {
+            add(head, &path.segs, start, &mut out);
+            add(tail, &rev.segs, end, &mut out);
+        }
+    }
+    Some(out)
 }
 
 /// Axis-aligned box.

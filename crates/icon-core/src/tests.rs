@@ -454,3 +454,69 @@ fn cloner_reverse_puts_the_first_copy_in_front() {
     p.set_kind(cl, k).unwrap();
     assert_eq!(front(&p), vec![4.0]);
 }
+
+fn set_bool(p: &mut Project, id: u32, f: impl FnOnce(&mut NodeKind)) {
+    let mut k = p.node(id).unwrap().kind.clone();
+    f(&mut k);
+    p.set_kind(id, k).unwrap();
+}
+
+/// The "controls" row: a bar with a ring knob near its left end.
+fn controls() -> (Project, u32) {
+    let (mut p, c) = one();
+    let bar = p.add_shape(c, Geom::Line { x1: 4.0, y1: 12.0, x2: 20.0, y2: 12.0 }).unwrap();
+    let ring = p.add_shape(c, Geom::Ellipse { x: 6.5, y: 10.0, w: 4.0, h: 4.0 }).unwrap();
+    let s = p.combine(&[bar, ring], true).unwrap();
+    (p, s)
+}
+
+fn bar_pieces(p: &Project, s: u32) -> Vec<(f64, f64)> {
+    let mut v: Vec<(f64, f64)> = p
+        .resolve(&p.eval(s, 0).unwrap(), false)
+        .iter()
+        .filter(|x| !x.path.closed)
+        .map(|x| {
+            let b = x.path.bbox();
+            ((b.x * 100.0).round() / 100.0, ((b.x + b.w) * 100.0).round() / 100.0)
+        })
+        .collect();
+    v.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    v
+}
+
+#[test]
+fn subtract_keeps_a_stub_by_squeezing_the_gap() {
+    let (mut p, s) = controls();
+    // Kept: the left end survives as a dot 0.5 px clear of the ring.
+    assert_eq!(bar_pieces(&p, s), vec![(4.0, 4.0), (14.5, 20.0)]);
+    set_bool(&mut p, s, |k| if let NodeKind::Boolean { stubs, .. } = k { *stubs = false });
+    assert_eq!(bar_pieces(&p, s), vec![(14.5, 20.0)]);
+}
+
+#[test]
+fn subtract_gap_per_side_joins_where_it_is_zero() {
+    let (mut p, s) = controls();
+    set_bool(&mut p, s, |k| {
+        if let NodeKind::Boolean { linked, sides, stubs, .. } = k {
+            *linked = false;
+            *sides = [1.0, 0.0, 1.0, 1.0];
+            *stubs = false;
+        }
+    });
+    // Nothing cut to the right of the ring: the bar runs into it.
+    let v = bar_pieces(&p, s);
+    assert_eq!(v.len(), 1);
+    assert!(v[0].0 <= 10.5 && v[0].1 == 20.0, "{v:?}");
+}
+
+#[test]
+fn subtract_hollow_clears_the_inside_of_closed_cutters() {
+    let (mut p, c) = one();
+    let ray = p.add_shape(c, Geom::Line { x1: 12.0, y1: 2.0, x2: 12.0, y2: 22.0 }).unwrap();
+    let sun = p.add_shape(c, Geom::Ellipse { x: 6.0, y: 6.0, w: 12.0, h: 12.0 }).unwrap();
+    let s = p.combine(&[ray, sun], true).unwrap();
+    let count = |p: &Project| p.resolve(&p.eval(s, 0).unwrap(), false).iter().filter(|x| !x.path.closed).count();
+    assert_eq!(count(&p), 3, "two rays and the bit inside");
+    set_bool(&mut p, s, |k| if let NodeKind::Boolean { hollow, .. } = k { *hollow = true });
+    assert_eq!(count(&p), 2);
+}

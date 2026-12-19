@@ -1302,9 +1302,28 @@ function nodeMeta(n) {
   return "";
 }
 
+// "sides.1" reads one entry of an array setting.
+function paramOf(n, key) {
+  const [k, i] = key.split(".");
+  if (k === "linked") return n.linked !== false;
+  if (k === "stubs") return n.stubs !== false;
+  return i === undefined ? n[k] ?? false : (n[k] ?? [n.gap, n.gap, n.gap, n.gap])[+i];
+}
+function paramPatch(n, key, v) {
+  const [k, i] = key.split(".");
+  if (i !== undefined) { const a = [...(n[k] ?? [n.gap, n.gap, n.gap, n.gap])]; a[+i] = v; return { [k]: a }; }
+  // Going per side starts every side at the shared gap.
+  if (k === "linked" && v === false) return { linked: false, sides: [n.gap, n.gap, n.gap, n.gap] };
+  return { [k]: v };
+}
+
 // The settings each operation shows for its mode: [key, label, step].
 function opParams(n) {
-  if (n.type === "boolean") return n.op === "subtract" ? [["gap", "Gap", 0.25]] : [];
+  if (n.type === "boolean") {
+    if (n.op !== "subtract") return [];
+    const gaps = n.linked === false ? [["sides.0", "Gap left", 0.25], ["sides.1", "Gap right", 0.25], ["sides.2", "Gap top", 0.25], ["sides.3", "Gap bottom", 0.25]] : [["gap", "Gap", 0.25]];
+    return [["linked", "Same gap all round", 0], ...gaps, ["stubs", "Keep stubs", 0], ["hollow", "Hollow closed shapes", 0]];
+  }
   if (n.type === "isometric") return [["angle", "Angle °", 0.5]];
   if (n.type !== "cloner") return [];
   const p = n.mode === "grid" ? [["cols", "Columns", 1], ["rows", "Rows", 1], ["dx", "X spacing", 0.25], ["dy", "Y spacing", 0.25]]
@@ -1344,9 +1363,10 @@ function renderGraph() {
         return `<div class="prow"><span class="port in ${on ? "on" : ""}" data-node="${n.id}" data-port="${i}"></span><span class="lbl">${nm}</span></div>`;
       }).join("");
       for (const [key, label, step] of opParams(n)) {
-        body += typeof n[key] === "boolean"
-          ? `<div class="field"><span>${label}</span><input data-param="${key}" type="checkbox" ${n[key] ? "checked" : ""} /></div>`
-          : `<div class="field"><span>${label}</span><input data-param="${key}" type="number" step="${step}" value="${fmt(n[key])}" /></div>`;
+        const v = paramOf(n, key);
+        body += typeof v === "boolean"
+          ? `<div class="field"><span>${label}</span><input data-param="${key}" type="checkbox" ${v ? "checked" : ""} /></div>`
+          : `<div class="field"><span>${label}</span><input data-param="${key}" type="number" step="${step}" min="0" value="${fmt(v)}" /></div>`;
       }
     }
     const div = html(`<div class="gn ${sel.includes(n.id) ? "sel" : ""}" data-id="${n.id}" style="left:${n.x}px;top:${n.y}px">
@@ -1370,7 +1390,7 @@ function renderGraph() {
       inp.addEventListener("change", () => {
         const v = inp.type === "checkbox" ? inp.checked : +inp.value;
         if (inp.type !== "checkbox" && !Number.isFinite(v)) return;
-        run("set_params", { id: n.id, params: { [inp.dataset.param]: v } });
+        run("set_params", { id: n.id, params: paramPatch(n, inp.dataset.param, v) });
       });
     }
   }
@@ -1741,8 +1761,22 @@ function opSettings(n, sec) {
   if (n.type === "boolean") {
     sec.appendChild(field("Mode", seg([["subtract", "Subtract"], ["union", "Union"]], n.op, (v) => run("set_params", { id: n.id, params: { op: v } }))));
     if (n.op === "subtract") {
-      sec.appendChild(html(`<div class="note" style="margin-top:10px">The cutter (second input) leaves a gap in the base (first input).</div>`));
-      sec.appendChild(field("Gap", numField("px", n.gap, (v, s) => scrubbed("set_gap", { id: n.id, gap: v }, s), { step: 0.25 })));
+      const set = (patch, s) => scrubbed("set_params", { id: n.id, params: patch }, s);
+      const linked = n.linked !== false;
+      sec.appendChild(html(`<div class="note" style="margin-top:10px">The cutter (second input) leaves a gap in the base (first input). A side with gap 0 joins instead.</div>`));
+      sec.appendChild(field("Gap", seg([[true, "All round"], [false, "Per side"]], linked, (v) => set(paramPatch(n, "linked", v)))));
+      if (linked) sec.appendChild(field("", numField("px", n.gap, (v, s) => set({ gap: v }, s), { step: 0.25 })));
+      else {
+        const side = (i, label) => numField(label, paramOf(n, `sides.${i}`), (v, s) => set(paramPatch(n, `sides.${i}`, v), s), { step: 0.25 });
+        sec.appendChild(pair(side(0, "←"), side(1, "→")));
+        sec.appendChild(pair(side(2, "↑"), side(3, "↓")));
+      }
+      sec.appendChild(field("Stubs", seg([[true, "Keep"], [false, "Remove"]], n.stubs !== false, (v) => set({ stubs: v }))));
+      if (n.stubs !== false) {
+        sec.appendChild(field("Min length", numField("px", n.stub ?? 2, (v, s) => set({ stub: v }, s), { step: 0.25 })));
+        sec.appendChild(html(`<div class="lock">An end the cut would shorten below this is kept, a little closer to the cutter (a dot if there's no room).</div>`));
+      }
+      sec.appendChild(field("Inside loops", seg([[false, "Show"], [true, "Empty"]], !!n.hollow, (v) => set({ hollow: v }))));
     } else sec.appendChild(html(`<div class="note" style="margin-top:10px">Draws both inputs together. Feed it into a Subtract to cut with both.</div>`));
   } else if (n.type === "cloner") {
     const set = (patch, s) => scrubbed("set_params", { id: n.id, params: patch }, s);
