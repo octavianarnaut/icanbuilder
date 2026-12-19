@@ -85,7 +85,7 @@ let graphFor = null;        // canvas the node editor was last fitted to
 let scope = null;           // group entered with a double-click: clicks pick its members
 let trail = [];             // what's open, outermost first: { icon } or { asset }, with back = the view to return to. Empty = the grid of icons.
 let gridCols = Math.min(12, Math.max(3, +localStorage.getItem("icon-builder.cols") || 6));
-let alwaysNames = localStorage.getItem("icon-builder.names") === "1";
+
 let onion = localStorage.getItem("icon-builder.onion") === "1"; // show an icon that uses the asset, faintly, behind it
 let onionHost = null;       // which icon the onion shows
 
@@ -232,11 +232,11 @@ function renderAll() {
   $("doc-title").textContent = `${n} icon${n === 1 ? "" : "s"} · ${S()}px · stroke ${P.settings.stroke} · radius ${P.settings.radius}`;
   $("center").classList.toggle("grid-mode", inGrid());
   $("zoom-btn").style.visibility = inGrid() ? "hidden" : "";
-  if (inGrid()) { area = "grid"; $("world").replaceChildren(); $("overlay").replaceChildren(); renderGrid(true); }
-  else renderBoard();
+  if (inGrid() && area === "board") area = "grid";
+  renderBoard();
   renderCrumbs();
   renderLeft();
-  if (!inGrid()) renderGraph();
+  renderGraph();
   renderInspector();
   renderToolbar();
 }
@@ -366,6 +366,8 @@ function strokeAttrs() {
 function renderBoard() {
   const world = $("world");
   world.replaceChildren();
+  // On the grid the icons are drawn there instead (the node editor stays below).
+  if (inGrid()) { $("overlay").replaceChildren(); return renderGrid(true); }
   const s = S();
   const lit = leavesUnder(sel);
   for (const c of P.canvases) {
@@ -1971,7 +1973,7 @@ $("split").addEventListener("pointerdown", (e) => {
   sp.setPointerCapture(e.pointerId);
   const move = (ev) => {
     const frac = Math.min(0.85, Math.max(0.15, (ev.clientY - center.top) / center.height));
-    $("board").style.flex = `1 1 ${frac * 100}%`;
+    $("board").style.flex = $("glyphs").style.flex = `1 1 ${frac * 100}%`;
     $("nodes").style.flex = `0 0 ${(1 - frac) * 100}%`;
     localStorage.setItem("icon-builder.split", frac);
   };
@@ -1981,7 +1983,7 @@ $("split").addEventListener("pointerdown", (e) => {
 });
 {
   const frac = +localStorage.getItem("icon-builder.split");
-  if (frac) { $("board").style.flex = `1 1 ${frac * 100}%`; $("nodes").style.flex = `0 0 ${(1 - frac) * 100}%`; }
+  if (frac) { $("board").style.flex = $("glyphs").style.flex = `1 1 ${frac * 100}%`; $("nodes").style.flex = `0 0 ${(1 - frac) * 100}%`; }
 }
 
 // ---------- inspector ----------
@@ -2529,12 +2531,12 @@ window.addEventListener("blur", () => { releaseSpace(); setZoomKey(false); });
 // ---------- the grid of icons ----------
 
 const gscroll = $("gscroll"), gspace = $("gspace");
-const G_PAD = 28, G_GAP = 14, G_NAME = 20;
+const G_PAD = 0, G_GAP = 0, G_NAME = 0;
 let gridKeyCache = "", gridDrag = null, gridLastDown = null;
 
 function gridMetrics() {
   const w = gscroll.clientWidth - G_PAD * 2;
-  const cell = Math.max(24, Math.floor((w - G_GAP * (gridCols - 1)) / gridCols));
+  const cell = Math.max(24, (w - G_GAP * (gridCols - 1)) / gridCols);
   const rowH = cell + G_NAME + G_GAP;
   const n = P.icons.length + 1; // the trailing "+"
   return { cell, rowH, n, rows: Math.ceil(n / gridCols) };
@@ -2563,8 +2565,6 @@ function renderGrid(force = false) {
   if (!P || !inGrid()) return;
   const m = gridMetrics();
   $("gcols").value = gridCols; $("gcols-v").textContent = gridCols;
-  $("gnames").checked = alwaysNames;
-  $("glyphs").classList.toggle("names", alwaysNames);
   $("gcount").textContent = `${P.icons.length} icon${P.icons.length === 1 ? "" : "s"}`;
   gspace.style.height = G_PAD * 2 + m.rows * m.rowH - G_GAP + "px";
   const top = gscroll.scrollTop, h = gscroll.clientHeight;
@@ -2588,7 +2588,8 @@ function renderGrid(force = false) {
       d.className = "glyph" + (focus ? " focus" : "") + (gridDrag?.id === c.id && gridDrag.moving ? " lifted" : "");
       d.dataset.id = c.id;
       d.dataset.i = i;
-      d.innerHTML = `<div class="gbox" style="height:${m.cell}px">${focus ? pixelGrid(m.cell) : ""}${iconSvg(c)}</div><div class="gname"><span class="nm">${esc(c.name)}</span></div>`;
+      d.title = c.name;
+      d.innerHTML = `<div class="gbox" style="height:${m.cell}px">${focus ? pixelGrid(m.cell) : ""}${iconSvg(c)}</div>`;
     }
     frag.appendChild(d);
   }
@@ -2599,7 +2600,7 @@ function renderGrid(force = false) {
 function focusIcon(id, scrollTo = true) {
   if (active !== id) { sel = []; selEdge = null; scope = null; }
   active = id; canvasSel = true; area = "grid";
-  renderGrid(true); renderLeft(); renderInspector();
+  renderGrid(true); renderLeft(); renderGraph(); renderInspector();
   if (scrollTo) revealIcon(id);
 }
 function revealIcon(id) {
@@ -2637,17 +2638,19 @@ function iconMenu(e, c) {
     { label: "Delete icon", kb: "⌫", action: () => deleteCanvas(c) },
   ]);
 }
+// The name lives in the Layers header and the inspector, not on the grid.
 function renameFocused() {
   const c = canvas();
-  const nm = c && gspace.querySelector(`.glyph[data-id="${c.id}"] .nm`);
-  if (nm) renameInline(nm, c.name, (v) => run("rename_canvas", { canvas: c.id, name: v }));
+  if (!c) return;
+  setLeftTab("canvases");
+  renameInline($("layers-sub"), c.name, (v) => run("rename_canvas", { canvas: c.id, name: v }));
 }
 
 gscroll.addEventListener("scroll", () => requestAnimationFrame(() => renderGrid()));
 new ResizeObserver(() => P && renderGrid(true)).observe(gscroll);
 $("gcols").addEventListener("input", (e) => setCols(+e.target.value));
-$("gnames").addEventListener("change", (e) => { alwaysNames = e.target.checked; localStorage.setItem("icon-builder.names", alwaysNames ? "1" : "0"); renderGrid(true); });
-for (const id of ["gcols", "gnames"]) $(id).addEventListener("keydown", (e) => { if (e.key !== "Tab") { e.stopPropagation(); } if (e.key === "Escape") e.target.blur(); });
+$("layers-sub").addEventListener("dblclick", () => { if (inGrid()) renameFocused(); });
+for (const id of ["gcols"]) $(id).addEventListener("keydown", (e) => { if (e.key !== "Tab") { e.stopPropagation(); } if (e.key === "Escape") e.target.blur(); });
 // ⌘ + scroll or a pinch changes how many icons fit in a row.
 let gridWheel = 0;
 gscroll.addEventListener("wheel", (e) => {
@@ -2682,7 +2685,6 @@ gscroll.addEventListener("pointerdown", (e) => {
   gridLastDown = { t: now, id, x: e.clientX, y: e.clientY };
   if (prev && prev.id === id && now - prev.t < 450 && Math.hypot(e.clientX - prev.x, e.clientY - prev.y) < 6) {
     gridLastDown = null;
-    if (e.target.closest(".gname")) return renameFocused();
     return enterIcon(id);
   }
   focusIcon(id, false);
@@ -2752,6 +2754,20 @@ gscroll.addEventListener("pointerup", endGridDrag);
 gscroll.addEventListener("pointercancel", endGridDrag);
 
 function gridKey(e, mod, k) {
+  if (area === "nodes") {
+    if (e.key === "Escape") { closeMenu(); sel = []; selEdge = null; renderAll(); return; }
+    if (e.key === "Backspace" || e.key === "Delete") {
+      e.preventDefault();
+      if (selEdge) run("disconnect", { edge: selEdge });
+      else if (sel.length) deleteSel();
+      return;
+    }
+    if (mod && k === "d") { e.preventDefault(); duplicateSel(); return; }
+    if (mod && k === "c") { e.preventDefault(); copySel(); return; }
+    if (mod && k === "v") { e.preventDefault(); paste(); return; }
+    if (mod && !e.altKey && e.code === "KeyG") { e.preventDefault(); e.shiftKey ? ungroupSel() : groupSel(); return; }
+    return;
+  }
   const i = P.icons.findIndex((c) => c.id === active);
   const c = canvas();
   if (e.key === "-" || e.key === "_") { e.preventDefault(); setCols(gridCols + 1); return; }
