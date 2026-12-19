@@ -66,14 +66,8 @@ impl App {
                 p.set_settings(st);
             }
             // canvases
-            "add_canvas" => {
-                let at = match (a["x"].as_f64(), a["y"].as_f64()) {
-                    (Some(x), Some(y)) => Some((x, y)),
-                    _ => None,
-                };
-                ret = json!(p.add_canvas(at, a["name"].as_str()));
-            }
-            "move_canvas" => e(p.move_canvas(u("canvas")?, f("x")?, f("y")?))?,
+            "add_canvas" => ret = json!(p.add_canvas(a["name"].as_str())),
+            "move_canvas_to" => e(p.move_canvas_to(u("canvas")?, u("index")? as usize))?,
             "rename_canvas" => e(p.rename_canvas(u("canvas")?, &s("name")?))?,
             "delete_canvas" => e(p.delete_canvas(u("canvas")?))?,
             "duplicate_canvas" => ret = r(p.duplicate_canvas(u("canvas")?))?,

@@ -5,7 +5,7 @@ const HEAD: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height=
 
 fn one() -> (Project, u32) {
     let mut p = Project::empty();
-    let c = p.add_canvas(None, None);
+    let c = p.add_canvas(None);
     (p, c)
 }
 
@@ -21,15 +21,44 @@ fn a_new_file_is_an_empty_artboard() {
 }
 
 #[test]
-fn canvases_line_up_left_to_right() {
+fn icons_line_up_in_grid_order() {
     let mut p = Project::empty();
-    let a = p.add_canvas(None, None);
-    let b = p.add_canvas(None, None);
+    let a = p.add_canvas(None);
+    let b = p.add_canvas(None);
+    let c = p.add_canvas(None);
     let v = p.view();
     assert_eq!(v.canvases[0].name, "Icon");
     assert_eq!(v.canvases[1].name, "Icon 2");
-    assert!(v.canvases[1].x > v.canvases[0].x + 24.0);
     assert_ne!(a, b);
+    let order = |p: &Project| p.canvases.iter().filter(|c| !c.asset).map(|c| c.id).collect::<Vec<_>>();
+    p.move_canvas_to(c, 0).unwrap();
+    assert_eq!(order(&p), vec![c, a, b]);
+    p.move_canvas_to(c, 9).unwrap();
+    assert_eq!(order(&p), vec![a, b, c]);
+    let d = p.duplicate_canvas(a).unwrap();
+    assert_eq!(order(&p), vec![a, d, b, c]);
+}
+
+#[test]
+fn free_placed_icons_become_a_grid_in_reading_order() {
+    let old = serde_json::json!({
+        "format": 2,
+        "settings": {"size": 24.0, "stroke": 2.0, "linecap": "round", "linejoin": "round", "radius": 2.0, "color": "currentColor"},
+        "canvases": [
+            {"id": 1, "name": "B", "x": 40.0, "y": 0.0},
+            {"id": 2, "name": "Asset", "x": 0.0, "y": 0.0, "asset": true},
+            {"id": 3, "name": "C", "x": -30.0, "y": 60.0},
+            {"id": 4, "name": "A", "x": 0.0, "y": 5.0},
+            {"id": 5, "name": "D", "x": 10.0, "y": 61.0}
+        ],
+        "nodes": [], "edges": [], "next_id": 5
+    });
+    let mut v = old.clone();
+    store::upgrade(&mut v);
+    let p: Project = serde_json::from_value(v).unwrap();
+    let names: Vec<&str> = p.canvases.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, vec!["A", "B", "C", "D", "Asset"]);
+    assert_eq!(p.format, 3);
 }
 
 #[test]
@@ -124,8 +153,8 @@ fn bezier_cutters_and_bases_work() {
 #[test]
 fn nodes_only_connect_on_their_canvas() {
     let mut p = Project::empty();
-    let a = p.add_canvas(None, None);
-    let b = p.add_canvas(None, None);
+    let a = p.add_canvas(None);
+    let b = p.add_canvas(None);
     let r = p.add_shape(a, rect(3.0, 3.0, 18.0, 18.0)).unwrap();
     let u = p.add_op(b, NodeKind::union(), 0.0, 0.0).unwrap();
     assert_eq!(p.connect(r, u, 0), Err(Error::OtherCanvas));
@@ -191,8 +220,8 @@ fn canvas_size_scales_the_drawings() {
 #[test]
 fn assets_save_a_whole_boolean_and_place_anywhere() {
     let mut p = Project::empty();
-    let a = p.add_canvas(None, None);
-    let b = p.add_canvas(None, None);
+    let a = p.add_canvas(None);
+    let b = p.add_canvas(None);
     let line = p.add_shape(a, Geom::Line { x1: 3.0, y1: 12.0, x2: 21.0, y2: 12.0 }).unwrap();
     let dot = p.add_shape(a, Geom::Ellipse { x: 10.0, y: 10.0, w: 4.0, h: 4.0 }).unwrap();
     let s = p.combine(&[line, dot], true).unwrap();
@@ -220,8 +249,8 @@ fn assets_save_a_whole_boolean_and_place_anywhere() {
 #[test]
 fn editing_an_asset_updates_every_placement() {
     let mut p = Project::empty();
-    let a = p.add_canvas(None, None);
-    let b = p.add_canvas(None, None);
+    let a = p.add_canvas(None);
+    let b = p.add_canvas(None);
     let r = p.add_shape(a, rect(4.0, 6.0, 16.0, 12.0)).unwrap();
     let cut = p.add_shape(a, Geom::Line { x1: 4.0, y1: 10.0, x2: 20.0, y2: 10.0 }).unwrap();
     let s = p.combine(&[r, cut], true).unwrap();
@@ -244,7 +273,7 @@ fn editing_an_asset_updates_every_placement() {
 #[test]
 fn stretching_an_instance_refits_shapes_and_scales_paths() {
     let (mut p, c) = one();
-    let host = p.add_canvas(None, None);
+    let host = p.add_canvas(None);
     let r = p.add_shape(c, rect(6.0, 6.0, 12.0, 12.0)).unwrap();
     let asset = p.save_asset(r, None).unwrap();
     let i = p.place_asset(asset, host, 12.0, 12.0).unwrap();
@@ -276,7 +305,7 @@ fn assets_nest_but_never_loop() {
     let folder = p.save_asset(body, Some("Folder")).unwrap();
     // The tab goes inside the folder asset.
     p.place_asset(tab_a, folder, 7.0, 5.5).unwrap();
-    let host = p.add_canvas(None, None);
+    let host = p.add_canvas(None);
     p.place_asset(folder, host, 12.0, 12.0).unwrap();
     let svg = p.export_svg(host).unwrap();
     assert_eq!(svg.matches("<rect").count(), 2, "{svg}");
@@ -337,8 +366,8 @@ fn old_frozen_assets_become_asset_canvases() {
 #[test]
 fn copies_keep_their_wiring() {
     let mut p = Project::empty();
-    let a = p.add_canvas(None, None);
-    let b = p.add_canvas(None, None);
+    let a = p.add_canvas(None);
+    let b = p.add_canvas(None);
     let line = p.add_shape(a, Geom::Line { x1: 3.0, y1: 12.0, x2: 21.0, y2: 12.0 }).unwrap();
     let dot = p.add_shape(a, Geom::Ellipse { x: 10.0, y: 10.0, w: 4.0, h: 4.0 }).unwrap();
     let s = p.combine(&[line, dot], true).unwrap();
@@ -473,7 +502,7 @@ fn early_subtract_and_union_files_still_open() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let mut p = Project::empty();
-    let c = p.add_canvas(None, None);
+    let c = p.add_canvas(None);
     let a = p.add_shape(c, rect(3.0, 3.0, 8.0, 8.0)).unwrap();
     let b = p.add_shape(c, rect(9.0, 9.0, 8.0, 8.0)).unwrap();
     let s = p.combine(&[a, b], true).unwrap();
@@ -494,7 +523,7 @@ fn early_subtract_and_union_files_still_open() {
 #[test]
 fn group_bundles_shapes_and_ungroups() {
     let mut p = Project::empty();
-    let c = p.add_canvas(None, None);
+    let c = p.add_canvas(None);
     let bars: Vec<u32> = (0..3)
         .map(|i| p.add_shape(c, Geom::Line { x1: 4.0, y1: 6.0 + 6.0 * i as f64, x2: 20.0, y2: 6.0 + 6.0 * i as f64 }).unwrap())
         .collect();
@@ -532,7 +561,7 @@ fn group_bundles_shapes_and_ungroups() {
 #[test]
 fn wiring_into_a_group_appends_and_disconnect_closes_the_hole() {
     let mut p = Project::empty();
-    let c = p.add_canvas(None, None);
+    let c = p.add_canvas(None);
     let a = p.add_shape(c, Geom::Rect { x: 2.0, y: 2.0, w: 6.0, h: 6.0 }).unwrap();
     let b = p.add_shape(c, Geom::Rect { x: 12.0, y: 2.0, w: 6.0, h: 6.0 }).unwrap();
     let d = p.add_shape(c, Geom::Rect { x: 2.0, y: 12.0, w: 6.0, h: 6.0 }).unwrap();
@@ -810,7 +839,7 @@ fn many_instances_stay_quick() {
     let folder = p.save_asset(s, Some("Folder")).unwrap();
     p.place_asset(tab_a, folder, 7.0, 5.5).unwrap();
     for _ in 0..40 {
-        let h = p.add_canvas(None, None);
+        let h = p.add_canvas(None);
         let i = p.place_asset(folder, h, 12.0, 12.0).unwrap();
         let x = p.add_shape(h, Geom::Ellipse { x: 14.0, y: 12.0, w: 6.0, h: 6.0 }).unwrap();
         p.combine(&[i, x], true).unwrap();

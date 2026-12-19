@@ -25,8 +25,6 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const DEFAULT_GAP: f64 = 2.0;
 /// Smallest side a resized shape may have, in canvas px.
 pub const MIN_SIDE: f64 = 1.0;
-/// Space between canvases created one after another, in canvas sides.
-const CANVAS_GAP: f64 = 0.75;
 
 // ---------- family settings ----------
 
@@ -492,9 +490,6 @@ impl Element {
 pub struct Canvas {
     pub id: u32,
     pub name: String,
-    /// Position on the board, in canvas px.
-    pub x: f64,
-    pub y: f64,
     /// An asset's own canvas: off the board, drawn wherever it's placed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub asset: bool,
@@ -739,7 +734,7 @@ const IDENT: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 const MAX_NEST: u32 = 8;
 
 fn format_version() -> u32 {
-    2
+    3
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -828,8 +823,6 @@ pub struct LeafBox {
 pub struct CanvasView {
     pub id: u32,
     pub name: String,
-    pub x: f64,
-    pub y: f64,
     pub asset: bool,
     /// Top-most first, like a layers panel.
     pub layers: Vec<LayerView>,
@@ -947,36 +940,33 @@ impl Project {
                     }
                 }
             }
-            for c in &mut self.canvases {
-                c.x = (c.x * k).round();
-                c.y = (c.y * k).round();
-            }
         }
         self.settings = s;
     }
 
     // ----- canvases -----
 
-    /// Adds a canvas. Without a position, it goes right of the last one.
-    pub fn add_canvas(&mut self, at: Option<(f64, f64)>, name: Option<&str>) -> u32 {
-        let s = self.settings.size;
-        let (x, y) = at.unwrap_or_else(|| match self.canvases.iter().filter(|c| !c.asset).last() {
-            Some(c) => (c.x + s * (1.0 + CANVAS_GAP), c.y),
-            None => (0.0, 0.0),
-        });
+    /// Adds an icon at the end of the grid.
+    pub fn add_canvas(&mut self, name: Option<&str>) -> u32 {
         let name = match name.map(str::trim).filter(|n| !n.is_empty()) {
             Some(n) => n.to_string(),
             None => Self::unique("Icon", self.canvases.iter().map(|c| c.name.clone())),
         };
         let id = self.next();
-        self.canvases.push(Canvas { id, name, x: x.round(), y: y.round(), asset: false });
+        self.canvases.push(Canvas { id, name, asset: false });
         id
     }
 
-    pub fn move_canvas(&mut self, id: u32, x: f64, y: f64) -> Result<(), Error> {
-        let c = self.canvases.iter_mut().find(|c| c.id == id).ok_or(Error::NoCanvas(id))?;
-        c.x = x.round();
-        c.y = y.round();
+    /// Moves an icon to `index` in the grid (counting icons only, not assets).
+    pub fn move_canvas_to(&mut self, id: u32, index: usize) -> Result<(), Error> {
+        let from = self.canvases.iter().position(|c| c.id == id && !c.asset).ok_or(Error::NoCanvas(id))?;
+        let c = self.canvases.remove(from);
+        let icons: Vec<usize> = self.canvases.iter().enumerate().filter(|(_, c)| !c.asset).map(|(i, _)| i).collect();
+        let at = match icons.get(index) {
+            Some(&i) => i,
+            None => icons.last().map(|&i| i + 1).unwrap_or(self.canvases.len()),
+        };
+        self.canvases.insert(at, c);
         Ok(())
     }
 
@@ -1003,17 +993,14 @@ impl Project {
         Ok(())
     }
 
-    /// Copies a canvas with everything on it, placed right of the original.
+    /// Copies a canvas with everything on it, placed right after the original.
     pub fn duplicate_canvas(&mut self, id: u32) -> Result<u32, Error> {
         let c = self.canvas(id)?.clone();
-        let s = self.settings.size;
         let name = Self::unique(&format!("{} copy", c.name), self.canvases.iter().filter(|o| o.asset == c.asset).map(|c| c.name.clone()));
-        let new = self.add_canvas(Some((c.x + s * (1.0 + CANVAS_GAP), c.y)), Some(&name));
-        if c.asset {
-            if let Some(n) = self.canvases.iter_mut().find(|x| x.id == new) {
-                (n.x, n.y, n.asset) = (0.0, 0.0, true);
-            }
-        }
+        let new = self.add_canvas(Some(&name));
+        let made = self.canvases.pop().unwrap();
+        let at = self.canvases.iter().position(|x| x.id == id).map(|i| i + 1).unwrap_or(self.canvases.len());
+        self.canvases.insert(at, Canvas { asset: c.asset, ..made });
         let roots: Vec<u32> = self.nodes.iter().filter(|n| n.canvas == id && self.is_root(n.id)).map(|n| n.id).collect();
         self.copy_nodes(&roots, new, 0.0, 0.0, 0.0)?;
         Ok(new)
@@ -1707,7 +1694,7 @@ impl Project {
             self.canvases.iter().filter(|c| c.asset).map(|c| c.name.clone()),
         );
         let id = self.next();
-        self.canvases.push(Canvas { id, name: name.clone(), x: 0.0, y: 0.0, asset: true });
+        self.canvases.push(Canvas { id, name: name.clone(), asset: true });
         for k in self.subtree(&[node]) {
             self.node_mut(k)?.canvas = id;
         }
@@ -2050,7 +2037,7 @@ impl Project {
         }
         layers.reverse();
         let elements: Vec<Element> = render.iter().flat_map(|i| i.elements.clone()).collect();
-        CanvasView { id: c.id, name: c.name.clone(), x: c.x, y: c.y, asset: c.asset, layers, svg: self.svg_of(&elements), render, boxes }
+        CanvasView { id: c.id, name: c.name.clone(), asset: c.asset, layers, svg: self.svg_of(&elements), render, boxes }
     }
 
     pub fn export_svg(&self, canvas: u32) -> Result<String, Error> {

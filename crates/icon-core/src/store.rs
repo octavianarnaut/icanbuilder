@@ -60,7 +60,7 @@ fn migrate_assets(v: &mut Value) {
         let (w, h) = (a["w"].as_f64().unwrap_or(0.0), a["h"].as_f64().unwrap_or(0.0));
         let (ox, oy) = (((size - w) / 2.0).round(), ((size - h) / 2.0).round());
         offsets.insert(id, (ox, oy));
-        let canvas = crate::Canvas { id, name: a["name"].as_str().unwrap_or("Asset").to_string(), x: 0.0, y: 0.0, asset: true };
+        let canvas = crate::Canvas { id, name: a["name"].as_str().unwrap_or("Asset").to_string(), asset: true };
         if let Some(cs) = v["canvases"].as_array_mut() {
             cs.push(serde_json::to_value(canvas).unwrap());
         }
@@ -93,10 +93,47 @@ fn migrate_assets(v: &mut Value) {
     }
 }
 
+/// Icons used to be placed freely on a board. They are a grid now, in
+/// reading order: top to bottom, then left to right (a row is every icon
+/// within half a canvas of the row's first one).
+fn migrate_grid(v: &mut Value) {
+    let size = v["settings"]["size"].as_f64().unwrap_or(24.0);
+    let Some(cs) = v["canvases"].as_array_mut() else { return };
+    if !cs.iter().any(|c| c.get("x").is_some() || c.get("y").is_some()) {
+        return;
+    }
+    let pos = |c: &Value| (c["y"].as_f64().unwrap_or(0.0), c["x"].as_f64().unwrap_or(0.0));
+    let (mut icons, assets): (Vec<Value>, Vec<Value>) = cs.drain(..).partition(|c| !c["asset"].as_bool().unwrap_or(false));
+    icons.sort_by(|a, b| pos(a).partial_cmp(&pos(b)).unwrap_or(std::cmp::Ordering::Equal));
+    let mut rows: Vec<Vec<Value>> = vec![];
+    let mut top = f64::NEG_INFINITY;
+    for c in icons {
+        let y = pos(&c).0;
+        if y > top + size / 2.0 || rows.is_empty() {
+            top = y;
+            rows.push(vec![]);
+        }
+        rows.last_mut().unwrap().push(c);
+    }
+    for r in &mut rows {
+        r.sort_by(|a, b| pos(a).1.partial_cmp(&pos(b).1).unwrap_or(std::cmp::Ordering::Equal));
+    }
+    cs.extend(rows.into_iter().flatten());
+    cs.extend(assets);
+    for c in cs.iter_mut() {
+        if let Some(o) = c.as_object_mut() {
+            o.remove("x");
+            o.remove("y");
+        }
+    }
+    v["format"] = json!(3);
+}
+
 /// Brings a saved file of any earlier version up to date.
 pub fn upgrade(v: &mut Value) {
     migrate(v);
     migrate_assets(v);
+    migrate_grid(v);
 }
 
 impl Workspace {
