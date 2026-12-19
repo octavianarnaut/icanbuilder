@@ -38,9 +38,14 @@ const ICON = {
   isometric: svgIcon(`<path d="M12 3l9 5-9 5-9-5z"/><path d="M3 8v8l9 5 9-5V8"/><path d="M12 13v8"/>`),
 };
 const KIND_ICON = { rect: ICON.rect, ellipse: ICON.ellipse, line: ICON.line, polygon: ICON.polygon, path: ICON.path, instance: ICON.instance, subtract: ICON.subtract, union: ICON.union, cloner: ICON.cloner, isometric: ICON.isometric };
-const KIND_COLOR = { shape: "var(--c-input)", instance: "var(--c-out)", subtract: "var(--c-op)", union: "var(--c-op)", cloner: "#f5a623", isometric: "#f5a623" };
-const OP_INPUTS = { subtract: ["Base", "Cutter"], union: ["A", "B"], cloner: ["Input"], isometric: ["Input"] };
-const OP_NAME = { subtract: "Subtract", union: "Union", cloner: "Cloner", isometric: "Isometric" };
+const KIND_COLOR = { shape: "var(--c-input)", instance: "var(--c-out)", boolean: "var(--c-op)", cloner: "#f5a623", isometric: "#f5a623" };
+const opInputs = (n) => (n.type === "boolean" ? (n.op === "subtract" ? ["Base", "Cutter"] : ["A", "B"]) : ["Input"]);
+// The three node types; each picks its mode inside the node.
+const NODE_TYPES = [
+  { kind: "boolean", name: "Boolean", icon: () => ICON.subtract, extra: { op: "subtract" } },
+  { kind: "cloner", name: "Cloner", icon: () => ICON.cloner, extra: { mode: "linear" } },
+  { kind: "isometric", name: "Isometric", icon: () => ICON.isometric, extra: { face: "top" } },
+];
 const TOOLS = [
   { id: "move", name: "Move", key: "V", icon: ICON.move },
   { id: "frame", name: "Canvas", key: "F", icon: ICON.frame },
@@ -697,9 +702,7 @@ async function wrap(kind, extra) {
 function modifierItems() {
   if (rootsOf(sel).length !== 1) return [];
   return [
-    { label: "Clone in a row", action: () => wrap("cloner", { mode: "linear" }) },
-    { label: "Clone in a grid", action: () => wrap("cloner", { mode: "grid" }) },
-    { label: "Clone around center", action: () => wrap("cloner", { mode: "radial" }) },
+    { label: "Cloner", action: () => wrap("cloner", { mode: "linear" }) },
     { label: "Isometric", action: () => wrap("isometric", { face: "top" }) },
     { sep: true },
   ];
@@ -710,8 +713,7 @@ function selectionMenu(e) {
   const one = sel.length === 1 ? node(sel[0]) : null;
   const items = [];
   if (roots.length >= 2) {
-    items.push({ label: "Subtract selection", kb: "⌥⌘S", action: () => combine("subtract") });
-    items.push({ label: "Union selection", kb: "⌥⌘U", action: () => combine("union") });
+    items.push({ label: "Boolean", kb: "⌥⌘B", action: () => combine("subtract") });
     items.push({ sep: true });
   }
   items.push(...modifierItems());
@@ -1145,6 +1147,7 @@ function nodeMeta(n) {
     const what = n.mode === "grid" ? `${n.cols} × ${n.rows} grid` : n.mode === "radial" ? `${n.count} around a point` : `${n.count} in a row`;
     return what + (n.occlude ? " · front hides back" : "");
   }
+  if (n.type === "boolean") return n.op === "subtract" ? "Cutter leaves a gap" : "Both drawn together";
   if (n.type === "isometric") return `${n.face[0].toUpperCase() + n.face.slice(1)} face · ${fmt(n.angle)}°`;
   return "";
 }
@@ -1153,26 +1156,35 @@ function renderGraph() {
   const host = $("gnodes");
   host.replaceChildren();
   $("ghint").textContent = !active ? "Create a canvas to start." : graphNodes().length
-    ? "Wire a shape's right dot into Subtract or Union · right-click for more · ⌫ deletes"
+    ? "Wire a shape's right dot into a Boolean, Cloner or Isometric node · right-click for more · ⌫ deletes"
     : "Shapes you draw on this canvas show up here as nodes.";
   for (const n of graphNodes()) {
     const leaf = isLeaf(n);
     const color = KIND_COLOR[n.type];
-    const kindName = n.type === "shape" ? n.geom.shape === "polygon" && n.geom.sides === 3 ? "Triangle" : n.geom.shape[0].toUpperCase() + n.geom.shape.slice(1) : n.type === "instance" ? "Asset" : n.type === "cloner" || n.type === "isometric" ? "Modifier" : "Operation";
+    const kindName = n.type === "shape" ? n.geom.shape === "polygon" && n.geom.sides === 3 ? "Triangle" : n.geom.shape[0].toUpperCase() + n.geom.shape.slice(1) : n.type === "instance" ? "Asset" : n.type === "boolean" ? (n.op === "subtract" ? "Subtract" : "Union") : n.type === "cloner" ? { linear: "Row", grid: "Grid", radial: "Radial" }[n.mode] : n.face[0].toUpperCase() + n.face.slice(1) + " face";
     let body = `<div class="thumbrow"><span class="big">${thumb(n.id)}</span><span class="meta">${esc(nodeMeta(n))}</span></div>`;
     body += `<div class="prow out"><span class="lbl" style="text-align:right">${leaf ? "Shape" : "Result"}</span><span class="port out" data-node="${n.id}"></span></div>`;
     if (!leaf) {
-      const names = OP_INPUTS[n.type];
+      const modes = n.type === "boolean" ? [["subtract", "Subtract"], ["union", "Union"]] : n.type === "cloner" ? [["linear", "Linear"], ["grid", "Grid"], ["radial", "Radial"]] : [["top", "Top"], ["left", "Left"], ["right", "Right"]];
+      const key = n.type === "boolean" ? "op" : n.type === "cloner" ? "mode" : "face";
+      body += `<div class="field"><span>${n.type === "isometric" ? "Face" : "Mode"}</span><select data-act="mode" data-key="${key}">${modes.map(([v, l]) => `<option value="${v}" ${n[key] === v ? "selected" : ""}>${l}</option>`).join("")}</select></div>`;
+      const names = opInputs(n);
       body += names.map((nm, i) => {
         const on = P.edges.some((e) => e.to === n.id && e.port === i);
         return `<div class="prow"><span class="port in ${on ? "on" : ""}" data-node="${n.id}" data-port="${i}"></span><span class="lbl">${nm}</span></div>`;
       }).join("");
-      if (n.type === "subtract") body += `<div class="field"><span>Gap</span><input data-act="gap" type="number" step="0.25" min="0" max="8" value="${n.gap}" /></div>`;
+      if (n.type === "boolean" && n.op === "subtract") body += `<div class="field"><span>Gap</span><input data-act="gap" type="number" step="0.25" min="0" max="8" value="${n.gap}" /></div>`;
     }
     const div = html(`<div class="gn ${sel.includes(n.id) ? "sel" : ""}" data-id="${n.id}" style="left:${n.x}px;top:${n.y}px">
       <div class="hd"><span class="chip" style="background:${color}"></span><span>${esc(n.name)}</span><span class="k">${kindName}</span></div>
       <div class="bd">${body}</div></div>`);
     host.appendChild(div);
+    const mode = div.querySelector('[data-act="mode"]');
+    if (mode) {
+      mode.addEventListener("pointerdown", (e) => e.stopPropagation());
+      mode.addEventListener("keydown", (e) => e.stopPropagation());
+      mode.addEventListener("change", () => run("set_params", { id: n.id, params: { [mode.dataset.key]: mode.value } }));
+    }
     const gap = div.querySelector('[data-act="gap"]');
     if (gap) {
       gap.addEventListener("pointerdown", (e) => e.stopPropagation());
@@ -1356,13 +1368,7 @@ graph.addEventListener("contextmenu", (e) => {
     const at = toWorldG(e.clientX, e.clientY);
     showMenu(e.clientX, e.clientY, [
       { head: "Add node" },
-      { label: "Subtract", action: () => addOp("subtract", at) },
-      { label: "Union", action: () => addOp("union", at) },
-      { sep: true },
-      { label: "Cloner · linear", action: () => addOp("cloner", at, { mode: "linear" }) },
-      { label: "Cloner · grid", action: () => addOp("cloner", at, { mode: "grid" }) },
-      { label: "Cloner · radial", action: () => addOp("cloner", at, { mode: "radial" }) },
-      { label: "Isometric", action: () => addOp("isometric", at, { face: "top" }) },
+      ...NODE_TYPES.map((t) => ({ label: t.name, action: () => addOp(t.kind, at, t.extra) })),
     ]);
     return;
   }
@@ -1370,10 +1376,10 @@ graph.addEventListener("contextmenu", (e) => {
   if (!sel.includes(n.id)) { sel = [n.id]; renderAll(); }
   const items = [];
   if (sel.length >= 2 && rootsOf(sel).length >= 2) {
-    items.push({ label: "Subtract selection", action: () => combine("subtract") });
-    items.push({ label: "Union selection", action: () => combine("union") });
+    items.push({ label: "Boolean", action: () => combine("subtract") });
     items.push({ sep: true });
   }
+  items.push(...modifierItems());
   items.push({ label: "Save as asset", action: () => saveAsset(n.id) });
   items.push({ label: "Rename", action: () => renameNode(n) });
   items.push({ label: "Duplicate", kb: "⌘D", action: duplicateSel });
@@ -1402,22 +1408,15 @@ async function addOp(kind, at, extra = {}) {
 function renderNodeList() {
   const host = $("node-groups");
   host.replaceChildren();
-  const sec = html(`<div class="ngroup"><h3>Operations</h3></div>`);
+  const sec = html(`<div class="ngroup"><h3>Nodes</h3></div>`);
   const item = (host, kind, name, extra = {}) => {
-    const row = html(`<div class="nitem" title="Click to add, or drag into the graph"><span class="sw">${ICON[kind]}</span><span>${name}</span></div>`);
+    const row = html(`<div class="nitem" title="Click to add, or drag into the graph"><span class="sw">${NODE_TYPES.find((t) => t.kind === kind).icon()}</span><span>${name}</span></div>`);
     row.addEventListener("pointerdown", (e) => startPaletteDrag(e, kind, name, extra));
     host.appendChild(row);
   };
-  item(sec, "subtract", "Subtract");
-  item(sec, "union", "Union");
+  for (const t of NODE_TYPES) item(sec, t.kind, t.name, t.extra);
   host.appendChild(sec);
-  const mods = html(`<div class="ngroup"><h3>Modifiers</h3></div>`);
-  item(mods, "cloner", "Cloner · linear", { mode: "linear" });
-  item(mods, "cloner", "Cloner · grid", { mode: "grid" });
-  item(mods, "cloner", "Cloner · radial", { mode: "radial" });
-  item(mods, "isometric", "Isometric", { face: "top" });
-  host.appendChild(mods);
-  host.appendChild(html(`<div class="ngroup"><h3>Tip</h3><div style="padding:0 10px;color:var(--gmuted);line-height:1.5">Select shapes on the canvas, right-click and choose Subtract or Union to wire them for you.</div></div>`));
+  host.appendChild(html(`<div class="ngroup"><h3>Tip</h3><div style="padding:0 10px;color:var(--gmuted);line-height:1.5">Each node picks its mode inside: Boolean (subtract, union), Cloner (linear, grid, radial), Isometric (top, left, right). Select shapes on the canvas and right-click to wire them for you.</div></div>`));
 }
 
 function startPaletteDrag(e, kind, name, extra = {}) {
@@ -1555,7 +1554,7 @@ function selectionSection(c) {
   const b = selBox(c);
   const n = sel.length === 1 ? node(sel[0]) : null;
   const title = n ? esc(n.name) : `${sel.length} layers`;
-  const kind = n ? (n.type === "shape" ? n.geom.shape : n.type) : "";
+  const kind = n ? (n.type === "shape" ? n.geom.shape : n.type === "boolean" ? n.op : n.type) : "";
   const sec = html(`<div class="sec"><h3>${n ? `<span class="ico" style="width:14px;height:14px;display:inline-grid">${KIND_ICON[kind] ?? ""}</span>` : ""}${title}<span class="k">${kind}</span></h3></div>`);
   sec.querySelectorAll(".ico svg").forEach((s) => { s.style.width = "14px"; s.style.height = "14px"; s.style.fill = "none"; s.style.stroke = "currentColor"; s.style.strokeWidth = 2; });
   const setGeom = (patch, scrubbing) => scrubbed("set_geom", { id: n.id, geom: { ...n.geom, ...patch } }, scrubbing);
@@ -1583,11 +1582,12 @@ function selectionSection(c) {
     const move = (dx, dy) => run("move_shapes", { ids: sel, dx, dy });
     sec.appendChild(pair(numField("X", b.x, (v) => move(v - b.x, 0)), numField("Y", b.y, (v) => move(0, v - b.y))));
   }
-  if (n?.type === "subtract") {
-    sec.appendChild(html(`<div class="note" style="margin-top:10px">The cutter leaves a gap in the base.</div>`));
-    sec.appendChild(field("Gap", numField("px", n.gap, (v, s) => scrubbed("set_gap", { id: n.id, gap: v }, s), { step: 0.25 })));
-  } else if (n?.type === "union") {
-    sec.appendChild(html(`<div class="note" style="margin-top:10px">Draws both inputs together. Feed it into a Subtract to cut with both.</div>`));
+  if (n?.type === "boolean") {
+    sec.appendChild(field("Mode", seg([["subtract", "Subtract"], ["union", "Union"]], n.op, (v) => run("set_params", { id: n.id, params: { op: v } }))));
+    if (n.op === "subtract") {
+      sec.appendChild(html(`<div class="note" style="margin-top:10px">The cutter (second input) leaves a gap in the base (first input).</div>`));
+      sec.appendChild(field("Gap", numField("px", n.gap, (v, s) => scrubbed("set_gap", { id: n.id, gap: v }, s), { step: 0.25 })));
+    } else sec.appendChild(html(`<div class="note" style="margin-top:10px">Draws both inputs together. Feed it into a Subtract to cut with both.</div>`));
   } else if (n?.type === "cloner") {
     const set = (patch, s) => scrubbed("set_params", { id: n.id, params: patch }, s);
     sec.appendChild(html(`<div class="note" style="margin-top:10px">Repeats its input. The last copy is in front.</div>`));
@@ -1613,8 +1613,8 @@ function selectionSection(c) {
   }
   const btns = html(`<div class="btns"></div>`);
   const add = (label, fn, cls = "btn") => { const bt = html(`<button class="${cls}">${label}</button>`); bt.onclick = fn; btns.appendChild(bt); };
-  if (rootsOf(sel).length >= 2) { add("Subtract", () => combine("subtract")); add("Union", () => combine("union")); }
-  if (rootsOf(sel).length === 1) { add("Clone", () => wrap("cloner", { mode: "linear" })); add("Isometric", () => wrap("isometric", { face: "top" })); }
+  if (rootsOf(sel).length >= 2) add("Boolean", () => combine("subtract"));
+  if (rootsOf(sel).length === 1) { add("Cloner", () => wrap("cloner", { mode: "linear" })); add("Isometric", () => wrap("isometric", { face: "top" })); }
   if (n) add("Save as asset", () => saveAsset(n.id));
   if (n?.type === "shape" && n.geom.shape === "path" && !editPath) add("Edit points", () => enterPathEdit(n.id));
   add("Delete", deleteSel);
@@ -1878,8 +1878,7 @@ window.addEventListener("keydown", async (e) => {
   if (mod && k === "v") { e.preventDefault(); paste(); return; }
   if (mod && k === "d") { e.preventDefault(); duplicateSel(); return; }
   if (mod && e.altKey && e.code === "KeyK" && sel.length === 1) { e.preventDefault(); saveAsset(sel[0]); return; }
-  if (mod && e.altKey && e.code === "KeyS") { e.preventDefault(); combine("subtract"); return; }
-  if (mod && e.altKey && e.code === "KeyU") { e.preventDefault(); combine("union"); return; }
+  if (mod && e.altKey && e.code === "KeyB") { e.preventDefault(); combine("subtract"); return; }
 
   if (area === "nodes") {
     if (e.key === "Backspace" || e.key === "Delete") {

@@ -99,7 +99,7 @@ fn subtract_cuts_the_base_with_the_cutter() {
     let line = p.add_shape(c, Geom::Line { x1: 3.0, y1: 12.0, x2: 21.0, y2: 12.0 }).unwrap();
     let dot = p.add_shape(c, Geom::Ellipse { x: 10.0, y: 10.0, w: 4.0, h: 4.0 }).unwrap();
     let s = p.combine(&[line, dot], true).unwrap();
-    assert!(matches!(p.node(s).unwrap().kind, NodeKind::Subtract { .. }));
+    assert!(p.node(s).unwrap().kind.is_subtract());
     let v = p.canvas_view(&p.canvases[0].clone());
     // The line is cut into two pieces around the dot, the dot stays whole.
     let line_items: Vec<_> = v.render.iter().filter(|i| i.shape == line).collect();
@@ -127,7 +127,7 @@ fn nodes_only_connect_on_their_canvas() {
     let a = p.add_canvas(None, None);
     let b = p.add_canvas(None, None);
     let r = p.add_shape(a, rect(3.0, 3.0, 18.0, 18.0)).unwrap();
-    let u = p.add_op(b, NodeKind::Union, 0.0, 0.0).unwrap();
+    let u = p.add_op(b, NodeKind::union(), 0.0, 0.0).unwrap();
     assert_eq!(p.connect(r, u, 0), Err(Error::OtherCanvas));
 }
 
@@ -135,8 +135,8 @@ fn nodes_only_connect_on_their_canvas() {
 fn connections_dont_loop() {
     let (mut p, c) = one();
     let r = p.add_shape(c, rect(3.0, 3.0, 18.0, 18.0)).unwrap();
-    let u1 = p.add_op(c, NodeKind::Union, 0.0, 0.0).unwrap();
-    let u2 = p.add_op(c, NodeKind::Union, 0.0, 0.0).unwrap();
+    let u1 = p.add_op(c, NodeKind::union(), 0.0, 0.0).unwrap();
+    let u2 = p.add_op(c, NodeKind::union(), 0.0, 0.0).unwrap();
     p.connect(r, u1, 0).unwrap();
     p.connect(u1, u2, 0).unwrap();
     assert_eq!(p.connect(u2, u1, 1), Err(Error::Cycle));
@@ -345,4 +345,28 @@ fn isometric_top_turns_a_square_into_a_rhombus() {
     assert!((b.w - 16.0).abs() < 1e-6, "{b:?}");
     assert!((b.h - 16.0 * (30f64).to_radians().tan()).abs() < 1e-6, "{b:?}");
     assert!((b.center().x - 12.0).abs() < 1e-6 && (b.center().y - 12.0).abs() < 1e-6);
+}
+
+#[test]
+fn early_subtract_and_union_files_still_open() {
+    let dir = std::env::temp_dir().join(format!("icon-builder-migrate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut p = Project::empty();
+    let c = p.add_canvas(None, None);
+    let a = p.add_shape(c, rect(3.0, 3.0, 8.0, 8.0)).unwrap();
+    let b = p.add_shape(c, rect(9.0, 9.0, 8.0, 8.0)).unwrap();
+    let s = p.combine(&[a, b], true).unwrap();
+    let mut json = serde_json::to_value(&p).unwrap();
+    for n in json["nodes"].as_array_mut().unwrap() {
+        if n["id"] == s {
+            n.as_object_mut().unwrap().remove("op");
+            n["type"] = serde_json::json!("subtract");
+        }
+    }
+    std::fs::write(dir.join("Old.iconfamily"), json.to_string()).unwrap();
+    let w = store::Workspace::open(dir.clone());
+    assert_eq!(w.current, "Old");
+    assert!(w.app.project.node(s).unwrap().kind.is_subtract());
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -393,10 +393,9 @@ pub enum NodeKind {
     Shape { geom: Geom },
     /// A placed asset: top-left corner and uniform scale.
     Instance { asset: u32, left: f64, top: f64, scale: f64 },
-    /// Input 0 is the base, input 1 the cutter: the cutter leaves a gap in the base.
-    Subtract { gap: f64 },
-    /// Draws both inputs as they are.
-    Union,
+    /// Boolean of two inputs. "subtract": input 0 is the base, input 1 the
+    /// cutter, which leaves `gap` of space in the base. "union": both drawn as they are.
+    Boolean { op: String, gap: f64 },
     /// Repeats its input: "linear" (count copies, each moved by dx, dy),
     /// "grid" (cols × rows, dx and dy apart) or "radial" (count copies turned
     /// around cx, cy). With `occlude`, copies in front hide the ones behind,
@@ -410,10 +409,20 @@ pub enum NodeKind {
 impl NodeKind {
     pub fn inputs(&self) -> u32 {
         match self {
-            NodeKind::Subtract { .. } | NodeKind::Union => 2,
+            NodeKind::Boolean { .. } => 2,
             NodeKind::Cloner { .. } | NodeKind::Isometric { .. } => 1,
             _ => 0,
         }
+    }
+
+    pub fn subtract() -> NodeKind {
+        NodeKind::Boolean { op: "subtract".into(), gap: DEFAULT_GAP }
+    }
+    pub fn union() -> NodeKind {
+        NodeKind::Boolean { op: "union".into(), gap: DEFAULT_GAP }
+    }
+    fn is_subtract(&self) -> bool {
+        matches!(self, NodeKind::Boolean { op, .. } if op == "subtract")
     }
 
     pub fn cloner(mode: &str, size: f64) -> NodeKind {
@@ -450,7 +459,10 @@ impl NodeKind {
                 face: if ["top", "left", "right"].contains(&face.as_str()) { face } else { "top".into() },
                 angle: angle.clamp(5.0, 60.0),
             },
-            NodeKind::Subtract { gap } => NodeKind::Subtract { gap: ((gap * 4.0).round() / 4.0).clamp(0.0, 8.0) },
+            NodeKind::Boolean { op, gap } => NodeKind::Boolean {
+                op: if op == "union" { op } else { "subtract".into() },
+                gap: ((gap * 4.0).round() / 4.0).clamp(0.0, 8.0),
+            },
             k => k,
         }
     }
@@ -807,10 +819,9 @@ impl Project {
             return Err(Error::NotAnOperation(0));
         }
         let base = match kind {
-            NodeKind::Union => "Union",
             NodeKind::Cloner { .. } => "Cloner",
             NodeKind::Isometric { .. } => "Isometric",
-            _ => "Subtract",
+            _ => "Boolean",
         };
         let kind = kind.clamped();
         let name = self.auto_name(canvas, base);
@@ -835,7 +846,7 @@ impl Project {
 
     pub fn set_gap(&mut self, id: u32, gap: f64) -> Result<(), Error> {
         match &mut self.node_mut(id)?.kind {
-            NodeKind::Subtract { gap: g } => {
+            NodeKind::Boolean { gap: g, .. } => {
                 *g = ((gap * 4.0).round() / 4.0).clamp(0.0, 8.0);
                 Ok(())
             }
@@ -933,7 +944,7 @@ impl Project {
             let mut acc = ids[0];
             for &next in &ids[1..] {
                 let (x, y) = right(p, &[acc, next]);
-                let u = p.add_op(canvas, NodeKind::Union, x, y)?;
+                let u = p.add_op(canvas, NodeKind::union(), x, y)?;
                 p.connect(acc, u, 0)?;
                 p.connect(next, u, 1)?;
                 acc = u;
@@ -945,7 +956,7 @@ impl Project {
         }
         let cutter = union_all(self, &roots[1..])?;
         let (x, y) = right(self, &[roots[0], cutter]);
-        let s = self.add_op(canvas, NodeKind::Subtract { gap: DEFAULT_GAP }, x, y)?;
+        let s = self.add_op(canvas, NodeKind::subtract(), x, y)?;
         self.connect(roots[0], s, 0)?;
         self.connect(cutter, s, 1)?;
         Ok(s)
@@ -1172,7 +1183,7 @@ impl Project {
                 let lower = parts.next().unwrap_or_default();
                 let upper = parts.next().unwrap_or_default();
                 match kind {
-                    NodeKind::Subtract { gap } => {
+                    NodeKind::Boolean { op, gap } if op == "subtract" => {
                         let cutters: Vec<Seg> = upper.iter().flat_map(|p| p.path.segs.iter().copied()).collect();
                         let clearance = self.settings.stroke + gap;
                         let mut out: Vec<Piece> = lower
@@ -1238,8 +1249,8 @@ impl Project {
                 Geom::Path { .. } => "path",
             },
             NodeKind::Instance { .. } => "instance",
-            NodeKind::Subtract { .. } => "subtract",
-            NodeKind::Union => "union",
+            NodeKind::Boolean { op, .. } if op == "union" => "union",
+            NodeKind::Boolean { .. } => "subtract",
             NodeKind::Cloner { .. } => "cloner",
             NodeKind::Isometric { .. } => "isometric",
         };
@@ -1247,7 +1258,7 @@ impl Project {
             Tree::Leaf { .. } => vec![],
             Tree::Op { kind: k, children, .. } => {
                 let roles: [Option<&'static str>; 2] =
-                    if matches!(k, NodeKind::Subtract { .. }) { [Some("base"), Some("cutter")] } else { [None, None] };
+                    if k.is_subtract() { [Some("base"), Some("cutter")] } else { [None, None] };
                 // Top-most first: the second input draws over the first.
                 let mut v: Vec<LayerView> =
                     children.iter().enumerate().filter_map(|(i, c)| c.as_ref().map(|c| self.layer_view(c, roles[i.min(1)]))).collect();

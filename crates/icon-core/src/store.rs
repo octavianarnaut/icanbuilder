@@ -26,6 +26,26 @@ fn clean_name(name: &str) -> String {
     if s.is_empty() { "Untitled".into() } else { s.chars().take(80).collect() }
 }
 
+/// Early canvas-first files had separate Subtract and Union nodes; they are
+/// now the two modes of one Boolean node.
+fn migrate(v: &mut Value) {
+    if let Some(nodes) = v["nodes"].as_array_mut() {
+        for n in nodes {
+            let t = n["type"].as_str().unwrap_or("").to_string();
+            if t == "subtract" || t == "union" {
+                n["type"] = json!("boolean");
+                n["op"] = json!(t);
+                if n.get("gap").is_none() {
+                    n["gap"] = json!(crate::DEFAULT_GAP);
+                }
+                if matches!(n["name"].as_str(), Some("Subtract") | Some("Union")) {
+                    n["name"] = json!("Boolean");
+                }
+            }
+        }
+    }
+}
+
 impl Workspace {
     /// Opens the folder and the last file used (or a new one).
     pub fn open(dir: PathBuf) -> Self {
@@ -81,7 +101,9 @@ impl Workspace {
 
     fn read(&self, name: &str) -> Result<Project, String> {
         let text = std::fs::read_to_string(self.path(name)).map_err(|e| format!("couldn't open {name}: {e}"))?;
-        serde_json::from_str(&text).map_err(|_| format!("{name} was made with an older version and can't be opened"))
+        let mut v: Value = serde_json::from_str(&text).map_err(|_| format!("{name} isn't an icon family"))?;
+        migrate(&mut v);
+        serde_json::from_value(v).map_err(|_| format!("{name} was made with an older version and can't be opened"))
     }
 
     fn load(&mut self, name: &str) -> Result<(), String> {

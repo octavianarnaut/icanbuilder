@@ -80,8 +80,8 @@ impl App {
             "set_geom" => e(p.set_geom(u("id")?, geom("geom")?))?,
             "add_op" => {
                 let kind = match s("kind")?.as_str() {
-                    "subtract" => NodeKind::Subtract { gap: crate::DEFAULT_GAP },
-                    "union" => NodeKind::Union,
+                    "boolean" | "subtract" => if a["op"].as_str() == Some("union") || s("kind")? == "union" { NodeKind::union() } else { NodeKind::subtract() },
+                    "union" => NodeKind::union(),
                     "cloner" => NodeKind::cloner(a["mode"].as_str().unwrap_or("linear"), p.settings.size),
                     "isometric" => NodeKind::Isometric { face: a["face"].as_str().unwrap_or("top").into(), angle: 30.0 },
                     k => return Err(format!("unknown operation {k}")),

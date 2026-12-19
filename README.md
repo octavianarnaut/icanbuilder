@@ -18,7 +18,7 @@ Every source plus the sample family on one page: `cargo run -p icon-core --examp
 - **Drawing.** Toolbar: Move (V), Canvas (F), Rectangle (R), Line (L), Ellipse (O), Polygon (Y), Pen (P).
   Stroke, corner radius, caps, joins and color come from the family settings (right panel).
 - **Nodes.** Every drawn shape is its own unconnected node in the node editor (bottom, active canvas only).
-  Wire nodes into Subtract (base + cutter, with a gap) or Union, or select shapes and right-click → Subtract / Union.
+  Three operation nodes, each with its mode inside: **Boolean** (Subtract with a gap, or Union), **Cloner** (Linear, Grid, Radial, optional "Hide behind") and **Isometric** (Top, Left, Right). Select shapes and right-click → Boolean, Cloner or Isometric.
   Modifiers: Cloner (row, grid, radial; optional "hide behind" occlusion) and Isometric (top / left / right face).
   Whatever doesn't feed another node is drawn on its canvas.
 - **Assets.** Right-click a shape or a whole boolean → Save as asset. The Assets tab (left sidebar) lists them;
