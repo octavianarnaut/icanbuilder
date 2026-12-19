@@ -1,4 +1,4 @@
-//! Centerline geometry: lines and circular arcs, plus the knockout cut.
+//! Centerline geometry: lines, circular arcs and cubic Beziers, plus the knockout cut.
 
 use std::f64::consts::{PI, TAU};
 
@@ -16,8 +16,8 @@ impl Pt {
     pub fn sub(self, o: Pt) -> Pt { pt(self.x - o.x, self.y - o.y) }
     pub fn add(self, o: Pt) -> Pt { pt(self.x + o.x, self.y + o.y) }
     pub fn mul(self, k: f64) -> Pt { pt(self.x * k, self.y * k) }
-    fn dot(self, o: Pt) -> f64 { self.x * o.x + self.y * o.y }
-    fn len(self) -> f64 { self.dot(self).sqrt() }
+    pub fn dot(self, o: Pt) -> f64 { self.x * o.x + self.y * o.y }
+    pub fn len(self) -> f64 { self.dot(self).sqrt() }
     pub fn dist(self, o: Pt) -> f64 { self.sub(o).len() }
     /// Quarter turns clockwise (screen coordinates, y down) about `c`.
     pub fn rotate(self, c: Pt, quarters: u8) -> Pt {
@@ -35,6 +35,22 @@ impl Pt {
 pub enum Seg {
     Line(Pt, Pt),
     Arc { c: Pt, r: f64, a0: f64, sweep: f64 },
+    /// Cubic Bezier: start, control 1, control 2, end.
+    Cubic(Pt, Pt, Pt, Pt),
+}
+
+fn cubic_at(a: Pt, b: Pt, c: Pt, d: Pt, t: f64) -> Pt {
+    let u = 1.0 - t;
+    a.mul(u * u * u).add(b.mul(3.0 * u * u * t)).add(c.mul(3.0 * u * t * t)).add(d.mul(t * t * t))
+}
+
+/// De Casteljau split at t: (left, right).
+fn cubic_split(a: Pt, b: Pt, c: Pt, d: Pt, t: f64) -> ([Pt; 4], [Pt; 4]) {
+    let lerp = |p: Pt, q: Pt| p.add(q.sub(p).mul(t));
+    let (ab, bc, cd) = (lerp(a, b), lerp(b, c), lerp(c, d));
+    let (abc, bcd) = (lerp(ab, bc), lerp(bc, cd));
+    let m = lerp(abc, bcd);
+    ([a, ab, abc, m], [m, bcd, cd, d])
 }
 
 impl Seg {
@@ -45,6 +61,7 @@ impl Seg {
                 let a = a0 + sweep * t;
                 pt(c.x + r * a.cos(), c.y + r * a.sin())
             }
+            Seg::Cubic(a, b, c, d) => cubic_at(a, b, c, d, t),
         }
     }
 
@@ -52,6 +69,10 @@ impl Seg {
         match *self {
             Seg::Line(a, b) => a.dist(b),
             Seg::Arc { r, sweep, .. } => r * sweep.abs(),
+            Seg::Cubic(..) => {
+                let n = 48;
+                (0..n).map(|k| self.at(k as f64 / n as f64).dist(self.at((k + 1) as f64 / n as f64))).sum()
+            }
         }
     }
 
@@ -77,6 +98,25 @@ impl Seg {
                     p.dist(self.at(0.0)).min(p.dist(self.at(1.0)))
                 }
             }
+            Seg::Cubic(..) => {
+                // Coarse samples, then narrow in around the closest one.
+                let n = 32;
+                let mut best = (0.0, f64::INFINITY);
+                for k in 0..=n {
+                    let t = k as f64 / n as f64;
+                    let d = p.dist(self.at(t));
+                    if d < best.1 {
+                        best = (t, d);
+                    }
+                }
+                let (mut lo, mut hi) = ((best.0 - 1.0 / n as f64).max(0.0), (best.0 + 1.0 / n as f64).min(1.0));
+                for _ in 0..24 {
+                    let m1 = lo + (hi - lo) / 3.0;
+                    let m2 = hi - (hi - lo) / 3.0;
+                    if p.dist(self.at(m1)) < p.dist(self.at(m2)) { hi = m2 } else { lo = m1 }
+                }
+                best.1.min(p.dist(self.at((lo + hi) / 2.0)))
+            }
         }
     }
 
@@ -84,6 +124,12 @@ impl Seg {
         match *self {
             Seg::Line(..) => Seg::Line(self.at(t0), self.at(t1)),
             Seg::Arc { c, r, a0, sweep } => Seg::Arc { c, r, a0: a0 + sweep * t0, sweep: sweep * (t1 - t0) },
+            Seg::Cubic(a, b, c, d) => {
+                let (_, right) = cubic_split(a, b, c, d, t0);
+                let t = if t0 >= 1.0 { 0.0 } else { (t1 - t0) / (1.0 - t0) };
+                let (left, _) = cubic_split(right[0], right[1], right[2], right[3], t);
+                Seg::Cubic(left[0], left[1], left[2], left[3])
+            }
         }
     }
 
@@ -93,6 +139,77 @@ impl Seg {
             Seg::Arc { c, r, a0, sweep } => {
                 Seg::Arc { c: f(c), r: r * scale, a0: a0 + PI / 2.0 * (quarters % 4) as f64, sweep }
             }
+            Seg::Cubic(a, b, c, d) => Seg::Cubic(f(a), f(b), f(c), f(d)),
+        }
+    }
+}
+
+/// 2D affine map: x' = a x + c y + e, y' = b x + d y + f.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Affine {
+    pub a: f64,
+    pub b: f64,
+    pub c: f64,
+    pub d: f64,
+    pub e: f64,
+    pub f: f64,
+}
+
+impl Affine {
+    pub fn translate(dx: f64, dy: f64) -> Affine {
+        Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: dx, f: dy }
+    }
+    /// Rotation by `angle` radians (clockwise on screen) about `p`.
+    pub fn rotate_about(p: Pt, angle: f64) -> Affine {
+        let (s, c) = angle.sin_cos();
+        Affine::linear_about(p, c, s, -s, c)
+    }
+    /// Linear map (a b c d) that keeps `p` in place.
+    pub fn linear_about(p: Pt, a: f64, b: f64, c: f64, d: f64) -> Affine {
+        Affine { a, b, c, d, e: p.x - a * p.x - c * p.y, f: p.y - b * p.x - d * p.y }
+    }
+    pub fn apply(&self, p: Pt) -> Pt {
+        pt(self.a * p.x + self.c * p.y + self.e, self.b * p.x + self.d * p.y + self.f)
+    }
+    pub fn is_translation(&self) -> bool {
+        (self.a - 1.0).abs() < 1e-12 && self.b.abs() < 1e-12 && self.c.abs() < 1e-12 && (self.d - 1.0).abs() < 1e-12
+    }
+    /// (scale, rotation) when the map keeps circles round and isn't mirrored.
+    fn similarity(&self) -> Option<(f64, f64)> {
+        if (self.a - self.d).abs() < 1e-9 && (self.b + self.c).abs() < 1e-9 {
+            Some((self.a.hypot(self.b), self.b.atan2(self.a)))
+        } else {
+            None
+        }
+    }
+}
+
+impl Seg {
+    /// Circular arc as cubics, at most a quarter turn each.
+    fn arc_cubics(c: Pt, r: f64, a0: f64, sweep: f64) -> Vec<Seg> {
+        let n = (sweep.abs() / (PI / 2.0)).ceil().max(1.0) as usize;
+        let th = sweep / n as f64;
+        let k = 4.0 / 3.0 * (th / 4.0).tan();
+        (0..n)
+            .map(|i| {
+                let (s0, s1) = (a0 + th * i as f64, a0 + th * (i + 1) as f64);
+                let p0 = pt(c.x + r * s0.cos(), c.y + r * s0.sin());
+                let p3 = pt(c.x + r * s1.cos(), c.y + r * s1.sin());
+                let p1 = p0.add(pt(-s0.sin(), s0.cos()).mul(k * r));
+                let p2 = p3.sub(pt(-s1.sin(), s1.cos()).mul(k * r));
+                Seg::Cubic(p0, p1, p2, p3)
+            })
+            .collect()
+    }
+
+    pub fn affine(&self, m: &Affine) -> Vec<Seg> {
+        match *self {
+            Seg::Line(a, b) => vec![Seg::Line(m.apply(a), m.apply(b))],
+            Seg::Cubic(a, b, c, d) => vec![Seg::Cubic(m.apply(a), m.apply(b), m.apply(c), m.apply(d))],
+            Seg::Arc { c, r, a0, sweep } => match m.similarity() {
+                Some((s, rot)) => vec![Seg::Arc { c: m.apply(c), r: r * s, a0: a0 + rot, sweep }],
+                None => Self::arc_cubics(c, r, a0, sweep).iter().flat_map(|s| s.affine(m)).collect(),
+            },
         }
     }
 }
@@ -135,6 +252,91 @@ impl Path {
         Path { segs, closed: true }
     }
 
+    pub fn affine(&self, m: &Affine) -> Path {
+        Path { segs: self.segs.iter().flat_map(|s| s.affine(m)).collect(), closed: self.closed }
+    }
+
+    /// The outline as a polygon (for inside tests).
+    pub fn polygon(&self) -> Vec<Pt> {
+        let mut out = vec![];
+        for s in &self.segs {
+            let n = if matches!(s, Seg::Line(..)) { 1 } else { 24 };
+            for k in 0..n {
+                out.push(s.at(k as f64 / n as f64));
+            }
+        }
+        out
+    }
+
+    /// Ellipse as four cubics, clockwise from the top.
+    pub fn ellipse(c: Pt, rx: f64, ry: f64) -> Path {
+        let k = 0.552_284_749_8;
+        let (t, r, b, l) = (pt(c.x, c.y - ry), pt(c.x + rx, c.y), pt(c.x, c.y + ry), pt(c.x - rx, c.y));
+        let segs = vec![
+            Seg::Cubic(t, pt(t.x + rx * k, t.y), pt(r.x, r.y - ry * k), r),
+            Seg::Cubic(r, pt(r.x, r.y + ry * k), pt(b.x + rx * k, b.y), b),
+            Seg::Cubic(b, pt(b.x - rx * k, b.y), pt(l.x, l.y + ry * k), l),
+            Seg::Cubic(l, pt(l.x, l.y - ry * k), pt(t.x - rx * k, t.y), t),
+        ];
+        Path { segs, closed: true }
+    }
+
+    /// Closed polygon with every corner rounded by `radius` (clamped so
+    /// neighbouring corners never overlap).
+    pub fn rounded_polygon(points: &[Pt], radius: f64) -> Path {
+        let n = points.len();
+        if n < 3 {
+            return Path::polyline(points);
+        }
+        if radius <= 0.0 {
+            let mut p = Path::polyline(points);
+            p.segs.push(Seg::Line(points[n - 1], points[0]));
+            p.closed = true;
+            return p;
+        }
+        // Per corner: (tangent in, arc, tangent out).
+        let corners: Vec<(Pt, Option<Seg>, Pt)> = (0..n)
+            .map(|i| {
+                let (a, p, b) = (points[(i + n - 1) % n], points[i], points[(i + 1) % n]);
+                let (la, lb) = (a.dist(p), b.dist(p));
+                if la < 1e-9 || lb < 1e-9 {
+                    return (p, None, p);
+                }
+                let u = a.sub(p).mul(1.0 / la);
+                let v = b.sub(p).mul(1.0 / lb);
+                let theta = u.dot(v).clamp(-1.0, 1.0).acos();
+                if theta < 1e-6 || (PI - theta) < 1e-6 {
+                    return (p, None, p);
+                }
+                let half = (theta / 2.0).tan();
+                let d = (radius / half).min(la / 2.0).min(lb / 2.0);
+                let r = d * half;
+                let (t1, t2) = (p.add(u.mul(d)), p.add(v.mul(d)));
+                let bis = u.add(v);
+                let bis = bis.mul(1.0 / bis.len());
+                let c = p.add(bis.mul(r / (theta / 2.0).sin()));
+                let a0 = (t1.y - c.y).atan2(t1.x - c.x);
+                let a1 = (t2.y - c.y).atan2(t2.x - c.x);
+                let mut sweep = a1 - a0;
+                while sweep > PI { sweep -= TAU; }
+                while sweep < -PI { sweep += TAU; }
+                (t1, Some(Seg::Arc { c, r, a0, sweep }), t2)
+            })
+            .collect();
+        let mut segs = vec![];
+        for i in 0..n {
+            let (_, arc, out) = corners[i];
+            if let Some(a) = arc {
+                segs.push(a);
+            }
+            let next_in = corners[(i + 1) % n].0;
+            if out.dist(next_in) > 1e-9 {
+                segs.push(Seg::Line(out, next_in));
+            }
+        }
+        Path { segs, closed: true }
+    }
+
     pub fn to_d(&self) -> String {
         let mut d = String::new();
         let Some(first) = self.segs.first() else { return d };
@@ -152,6 +354,9 @@ impl Path {
                         d += &format!("A{} {} 0 0 {} {} {}", fmt(r), fmt(r), flag, fmt(e.x), fmt(e.y));
                     }
                 }
+                Seg::Cubic(_, b, c, e) => {
+                    d += &format!("C{} {} {} {} {} {}", fmt(b.x), fmt(b.y), fmt(c.x), fmt(c.y), fmt(e.x), fmt(e.y))
+                }
             }
         }
         if self.closed {
@@ -165,6 +370,24 @@ fn min_dist(p: Pt, cutters: &[Seg]) -> f64 {
     cutters.iter().map(|s| s.dist(p)).fold(f64::INFINITY, f64::min)
 }
 
+/// Even-odd point in polygon.
+pub fn inside(poly: &[Pt], p: Pt) -> bool {
+    let mut inside = false;
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    let mut j = n - 1;
+    for i in 0..n {
+        let (a, b) = (poly[i], poly[j]);
+        if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
 /// Pieces shorter than this are dropped, so a gap never leaves a lone dot.
 const MIN_PIECE: f64 = 2.0;
 const STEP: f64 = 0.05;
@@ -172,12 +395,16 @@ const STEP: f64 = 0.05;
 /// Removes every part of `path` whose centerline is closer than `clearance`
 /// to any cutter centerline. With round caps, `clearance = stroke + gap`
 /// leaves exactly `gap` of empty space between the two strokes.
+/// Anything inside one of `regions` (filled shapes in front) goes too.
 /// Returns `None` when nothing is removed.
-pub fn knockout(path: &Path, cutters: &[Seg], clearance: f64) -> Option<Vec<Path>> {
+pub fn knockout(path: &Path, cutters: &[Seg], clearance: f64, regions: &[Vec<Pt>]) -> Option<Vec<Path>> {
     if cutters.is_empty() {
         return None;
     }
-    let keep = |s: &Seg, t: f64| min_dist(s.at(t), cutters) >= clearance;
+    let keep = |s: &Seg, t: f64| {
+        let p = s.at(t);
+        min_dist(p, cutters) >= clearance && !regions.iter().any(|r| inside(r, p))
+    };
     let mut pieces: Vec<(usize, f64, f64)> = vec![];
     let mut cut = false;
     for (i, s) in path.segs.iter().enumerate() {
@@ -294,7 +521,7 @@ impl Path {
     }
 }
 
-/// Parses SVG path data into centerline paths. Supports M L H V A Z (absolute
+/// Parses SVG path data into centerline paths. Supports M L H V C A Z (absolute
 /// and relative). Arcs must be circular (rx is used for both radii).
 pub fn parse_d(d: &str) -> Vec<Path> {
     #[derive(Debug)]
@@ -347,7 +574,7 @@ pub fn parse_d(d: &str) -> Vec<Path> {
                 continue;
             }
         }
-        let arity = match cmd.to_ascii_uppercase() { 'H' | 'V' => 1, 'A' => 7, _ => 2 };
+        let arity = match cmd.to_ascii_uppercase() { 'H' | 'V' => 1, 'A' => 7, 'C' => 6, _ => 2 };
         let nums: Vec<f64> = toks[k..].iter().take(arity).map_while(|t| match t { Tok::Num(n) => Some(*n), _ => None }).collect();
         if nums.len() < arity {
             k += nums.len().max(1);
@@ -376,6 +603,11 @@ pub fn parse_d(d: &str) -> Vec<Path> {
             'V' => {
                 let q = pt(p.x, if rel { p.y + nums[0] } else { nums[0] });
                 cur.segs.push(Seg::Line(p, q));
+                p = q;
+            }
+            'C' => {
+                let (c1, c2, q) = (base.add(pt(nums[0], nums[1])), base.add(pt(nums[2], nums[3])), base.add(pt(nums[4], nums[5])));
+                cur.segs.push(Seg::Cubic(p, c1, c2, q));
                 p = q;
             }
             'A' => {
